@@ -23,6 +23,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.api._helpers import handle_integrity_error, sql_col
+from app.auth import get_active_project_id
 from app.db import get_session
 from app.utils.audit import audit, AuditEvent
 
@@ -30,6 +31,9 @@ router = APIRouter(prefix="/api", tags=["devices"])
 
 
 DutyRole = Literal["duty", "standby", "none"]
+FaultMode = Literal["missing", "hold_last", "substitute"]
+HoldMode = Literal["indefinite", "max_age"]
+ConnMode = Literal["simplex", "redundant"]
 
 
 # ===========================================================================
@@ -48,6 +52,7 @@ class DeviceCreate(BaseModel):
     duty_role: DutyRole = "none"
     stale_after_sec: int = Field(30, ge=1)
     scan_interval_ms: int = Field(1000, ge=10)
+    connection_mode: ConnMode = "simplex"
     secondary_host: str | None = None
     secondary_port: int | None = Field(None, ge=1, le=65535)
     secondary_unit_id: int | None = Field(None, ge=0, le=255)
@@ -59,6 +64,10 @@ class DeviceCreate(BaseModel):
     retry_count: int = Field(1, ge=0, le=10)
     reconnect_initial_ms: int = Field(1000, ge=100, le=60000)
     reconnect_max_ms: int = Field(30000, ge=100, le=300000)
+    fault_mode: FaultMode = "missing"
+    substitute_value: float | None = None
+    hold_mode: HoldMode = "indefinite"
+    max_hold_sec: int | None = Field(None, ge=1)
 
 
 class DeviceUpdate(BaseModel):
@@ -71,6 +80,7 @@ class DeviceUpdate(BaseModel):
     duty_role: DutyRole | None = None
     stale_after_sec: int | None = Field(None, ge=1)
     scan_interval_ms: int | None = Field(None, ge=10)
+    connection_mode: ConnMode | None = None
     secondary_host: str | None = None
     secondary_port: int | None = Field(None, ge=1, le=65535)
     secondary_unit_id: int | None = Field(None, ge=0, le=255)
@@ -82,6 +92,10 @@ class DeviceUpdate(BaseModel):
     retry_count: int | None = Field(None, ge=0, le=10)
     reconnect_initial_ms: int | None = Field(None, ge=100, le=60000)
     reconnect_max_ms: int | None = Field(None, ge=100, le=300000)
+    fault_mode: FaultMode | None = None
+    substitute_value: float | None = None
+    hold_mode: HoldMode | None = None
+    max_hold_sec: int | None = Field(None, ge=1)
 
 
 class DeviceResponse(BaseModel):
@@ -97,6 +111,7 @@ class DeviceResponse(BaseModel):
     duty_role: str | None
     stale_after_sec: int
     scan_interval_ms: int
+    connection_mode: str
     secondary_host: str | None
     secondary_port: int | None
     secondary_unit_id: int | None
@@ -108,16 +123,21 @@ class DeviceResponse(BaseModel):
     retry_count: int
     reconnect_initial_ms: int
     reconnect_max_ms: int
+    fault_mode: str
+    substitute_value: float | None
+    hold_mode: str
+    max_hold_sec: int | None
 
 
 _DEVICE_SELECT = """
     SELECT d.id, d.name, d.channel_id, c.name AS channel_name,
            d.description, d.protocol, d.host, d.port, d.unit_id,
            d.duty_role, d.stale_after_sec, d.scan_interval_ms,
-           d.secondary_host, d.secondary_port, d.secondary_unit_id,
+           d.connection_mode, d.secondary_host, d.secondary_port, d.secondary_unit_id,
            d.redundant_device_id, d.duty_status_tag_id, d.manual_override, d.enabled,
            d.request_timeout_ms, d.retry_count,
-           d.reconnect_initial_ms, d.reconnect_max_ms
+           d.reconnect_initial_ms, d.reconnect_max_ms,
+           d.fault_mode, d.substitute_value, d.hold_mode, d.max_hold_sec
     FROM devices d
     JOIN channels c ON c.id = d.channel_id
 """
@@ -160,6 +180,7 @@ def _full_dev(row) -> dict[str, Any]:
         "duty_role": row.get("duty_role"),
         "stale_after_sec": row.get("stale_after_sec"),
         "scan_interval_ms": row.get("scan_interval_ms"),
+        "connection_mode": row.get("connection_mode"),
         "secondary_host": row.get("secondary_host"),
         "secondary_port": row.get("secondary_port"),
         "secondary_unit_id": row.get("secondary_unit_id"),
@@ -171,6 +192,10 @@ def _full_dev(row) -> dict[str, Any]:
         "retry_count": row.get("retry_count"),
         "reconnect_initial_ms": row.get("reconnect_initial_ms"),
         "reconnect_max_ms": row.get("reconnect_max_ms"),
+        "fault_mode": row.get("fault_mode"),
+        "substitute_value": row.get("substitute_value"),
+        "hold_mode": row.get("hold_mode"),
+        "max_hold_sec": row.get("max_hold_sec"),
     }
 
 
@@ -182,12 +207,14 @@ def _full_dev(row) -> dict[str, Any]:
 @router.get("/devices", response_model=list[DeviceResponse])
 def list_devices(
     db: Annotated[Session, Depends(get_session)],
+    project_id: Annotated[int, Depends(get_active_project_id)],
     channel_id: Annotated[int | None, Query(description="Filter by channel id")] = None,
 ):
     # Stage 6 (Phase OPC-web.2.2.b): hide soft-deleted devices from LIST.
     # Admin paths (GET/PATCH/DELETE /devices/{id}) bypass this filter.
-    sql = _DEVICE_SELECT + " WHERE d.deleted_at IS NULL"
-    params: dict = {}
+    # Multi-Project: scope to the caller's active project.
+    sql = _DEVICE_SELECT + " WHERE d.deleted_at IS NULL AND d.project_id = :pid"
+    params: dict = {"pid": project_id}
     if channel_id is not None:
         sql += " AND d.channel_id = :channel_id"
         params["channel_id"] = channel_id
@@ -220,6 +247,23 @@ def create_device(
 ):
     target_label = body.name
 
+    if body.connection_mode == "redundant" and (
+        body.secondary_host is None or body.secondary_port is None
+    ):
+        raise HTTPException(
+            400,
+            "connection_mode 'redundant' requires secondary_host and secondary_port",
+        )
+
+    # Multi-Project: a device inherits its channel's project (denormalized
+    # onto devices.project_id so list/scoping reads one indexed column).
+    device_project_id = db.execute(
+        text("SELECT project_id FROM channels WHERE id = :c"),
+        {"c": body.channel_id},
+    ).scalar()
+    if device_project_id is None:
+        raise HTTPException(400, f"channel {body.channel_id} not found")
+
     try:
         new_id = db.execute(
             text("""
@@ -227,25 +271,29 @@ def create_device(
                     channel_id, name, description, protocol,
                     host, port, unit_id,
                     duty_role, stale_after_sec, scan_interval_ms,
-                    secondary_host, secondary_port, secondary_unit_id,
+                    connection_mode, secondary_host, secondary_port, secondary_unit_id,
                     redundant_device_id, duty_status_tag_id,
                     manual_override, enabled,
                     request_timeout_ms, retry_count,
-                    reconnect_initial_ms, reconnect_max_ms
+                    reconnect_initial_ms, reconnect_max_ms,
+                    fault_mode, substitute_value, hold_mode, max_hold_sec,
+                    project_id
                 )
                 VALUES (
                     :channel_id, :name, :description, :protocol,
                     :host, :port, :unit_id,
                     :duty_role, :stale_after_sec, :scan_interval_ms,
-                    :secondary_host, :secondary_port, :secondary_unit_id,
+                    :connection_mode, :secondary_host, :secondary_port, :secondary_unit_id,
                     :redundant_device_id, :duty_status_tag_id,
                     :manual_override, :enabled,
                     :request_timeout_ms, :retry_count,
-                    :reconnect_initial_ms, :reconnect_max_ms
+                    :reconnect_initial_ms, :reconnect_max_ms,
+                    :fault_mode, :substitute_value, :hold_mode, :max_hold_sec,
+                    :project_id
                 )
                 RETURNING id
             """),
-            body.model_dump(),
+            {**body.model_dump(), "project_id": device_project_id},
         ).scalar_one()
         db.commit()
     except IntegrityError as e:
@@ -1475,3 +1523,92 @@ def _scan_enron(device_row, body: ScanRangeRequest) -> ScanRangeResponse:
         chunks=chunks,
         rows=rows,
     )
+
+
+@router.post("/devices/{device_id}/duplicate")
+def duplicate_device(
+    device_id: int,
+    request: Request,
+    db: Annotated[Session, Depends(get_session)],
+):
+    """Shallow-duplicate a device under a new "(copy)" name on the same
+    channel. Connection settings are copied; pairing/redundancy refs are
+    cleared (duty_role reset to "none" to keep
+    ck_devices_duty_role_consistency satisfied) and the copy is created
+    DISABLED so it never starts polling until reviewed. Register blocks
+    and tags are not copied."""
+    src = db.execute(
+        text("SELECT * FROM devices WHERE id = :id"), {"id": device_id}
+    ).mappings().first()
+    if src is None:
+        raise HTTPException(404, f"device {device_id} not found")
+
+    existing = set(db.execute(
+        text("SELECT name FROM devices WHERE channel_id = :c"),
+        {"c": src["channel_id"]},
+    ).scalars().all())
+    base = src["name"]
+    new_name = f"{base} (copy)"
+    n = 2
+    while new_name in existing:
+        new_name = f"{base} (copy {n})"
+        n += 1
+
+    params = {
+        "channel_id": src["channel_id"],
+        "name": new_name,
+        "description": src.get("description"),
+        "protocol": src.get("protocol"),
+        "host": src.get("host"),
+        "port": src.get("port"),
+        "unit_id": src.get("unit_id"),
+        "duty_role": "none",                 # reset: no redundant peer on a copy
+        "stale_after_sec": src.get("stale_after_sec"),
+        "scan_interval_ms": src.get("scan_interval_ms"),
+        "secondary_host": src.get("secondary_host"),
+        "secondary_port": src.get("secondary_port"),
+        "secondary_unit_id": src.get("secondary_unit_id"),
+        "redundant_device_id": None,         # references another row - do not copy
+        "duty_status_tag_id": None,          # references another row - do not copy
+        "manual_override": False,
+        "enabled": False,                    # copy starts disabled; review then enable
+        "request_timeout_ms": src.get("request_timeout_ms"),
+        "retry_count": src.get("retry_count"),
+        "reconnect_initial_ms": src.get("reconnect_initial_ms"),
+        "reconnect_max_ms": src.get("reconnect_max_ms"),
+    }
+    try:
+        new_id = db.execute(text("""
+            INSERT INTO devices (
+                channel_id, name, description, protocol,
+                host, port, unit_id,
+                duty_role, stale_after_sec, scan_interval_ms,
+                secondary_host, secondary_port, secondary_unit_id,
+                redundant_device_id, duty_status_tag_id,
+                manual_override, enabled,
+                request_timeout_ms, retry_count,
+                reconnect_initial_ms, reconnect_max_ms
+            ) VALUES (
+                :channel_id, :name, :description, :protocol,
+                :host, :port, :unit_id,
+                :duty_role, :stale_after_sec, :scan_interval_ms,
+                :secondary_host, :secondary_port, :secondary_unit_id,
+                :redundant_device_id, :duty_status_tag_id,
+                :manual_override, :enabled,
+                :request_timeout_ms, :retry_count,
+                :reconnect_initial_ms, :reconnect_max_ms
+            ) RETURNING id
+        """), params).scalar_one()
+        db.commit()
+    except IntegrityError as e:
+        db.rollback()
+        raise HTTPException(409, f"Could not duplicate device: {getattr(e, 'orig', e)}")
+
+    audit(AuditEvent(
+        action="device.duplicate",
+        target_type="device",
+        target_id=new_id,
+        target_label=new_name,
+        summary=f"Duplicated device {device_id} ('{base}') -> {new_id} ('{new_name}'), created disabled",
+    ), request)
+    return {"id": new_id, "name": new_name, "enabled": False}

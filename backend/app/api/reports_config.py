@@ -28,10 +28,27 @@ from sqlalchemy.orm import Session
 
 from app.db import get_session
 from app.utils.audit import audit, AuditEvent
+from app.utils.integrity import sha256_bytes
+from app.utils.signing import sign_digest
 from app.config import settings
+
+def _iv_watermark(db, ctx) -> str | None:
+    """Watermark text for a render: DRAFT until approved, else the configured
+    print watermark (system_settings 'report.print_watermark'); blank = none."""
+    so = ctx.get("signoff") or {}
+    status = str(so.get("status") or "").lower()
+    if not (status in ("approved", "active") or so.get("approved_by")):
+        return "DRAFT"
+    try:
+        v = db.execute(text("SELECT value FROM system_settings WHERE key = :k"),
+                       {"k": "report.print_watermark"}).scalar()
+        return (v or "").strip() or None
+    except Exception:
+        return None
+from app.api.signatures import signing_state, report_signoff_required, signoff_block_reason  # Phase B-ESIG.2
 from app.services.report_render import build_live_context, render_report
 from app.services.report_formats import render_html, build_report_data, to_json, to_xml
-from app.services.report_blocks import compile_blocks, build_block_context
+from app.services.report_blocks import compile_blocks, build_block_context, collect_block_tag_ids
 from app.services.report_aggregate import (
     resolve_report_context, DATA_FUNCTIONS, QUALITY_RULES, MISSING_ACTIONS,
     BAD_ACTIONS, VALUE_FORMATS,
@@ -45,7 +62,7 @@ from app.services.report_revisions import (
     effective_definition, document_header,
 )
 from app.services.report_jobs import record_job, list_jobs
-from app.auth import get_current_user, CurrentUser, require_role, Role
+from app.auth import get_current_user, CurrentUser, require_role, Role, get_active_project_id
 from app.services.report_defaults import get_default_style, set_default_style
 
 router = APIRouter(prefix="/api/report-config", tags=["report-config"])
@@ -128,6 +145,7 @@ class TriggerCreate(BaseModel):
     days_of_week: str | None = Field(None, max_length=32)   # "0,2,4" = Mon,Wed,Fri (multi-day weekly)
     interval_minutes: int | None = Field(None, ge=1)         # every-N-minutes
     cron_expr: str | None = Field(None, max_length=120)
+    run_at: datetime | None = None  # one-shot: fire once at this instant (tz-aware)
     # tag
     tag_id: int | None = None
     tag_edge: str = Field("to_nonzero", pattern="^(to_nonzero|rising|any_change)$")
@@ -149,6 +167,7 @@ class TriggerUpdate(BaseModel):
     days_of_week: str | None = Field(None, max_length=32)
     interval_minutes: int | None = Field(None, ge=1)
     cron_expr: str | None = Field(None, max_length=120)
+    run_at: datetime | None = None  # one-shot fire instant
     tag_id: int | None = None
     tag_edge: str | None = Field(None, pattern="^(to_nonzero|rising|any_change)$")
     tag_op: str | None = Field(None, pattern="^(=|==|!=|>|>=|<|<=)$")
@@ -172,6 +191,7 @@ class TriggerResponse(BaseModel):
     days_of_week: str | None
     interval_minutes: int | None
     cron_expr: str | None
+    run_at: datetime | None
     tag_id: int | None
     tag_edge: str | None
     tag_op: str | None
@@ -259,9 +279,13 @@ def _def_row(db: Session, def_id: int) -> DefinitionResponse:
 
 
 @router.get("/definitions", response_model=list[DefinitionResponse])
-def list_definitions(db: Annotated[Session, Depends(get_session)]):
+def list_definitions(
+    db: Annotated[Session, Depends(get_session)],
+    project_id: Annotated[int, Depends(get_active_project_id)],
+):
     rows = db.execute(text(
-        "SELECT id FROM report_definitions ORDER BY name")).all()
+        "SELECT id FROM report_definitions WHERE project_id = :pid ORDER BY name"),
+        {"pid": project_id}).all()
     return [_def_row(db, r[0]) for r in rows]
 
 
@@ -297,29 +321,35 @@ def get_definition(def_id: int, db: Annotated[Session, Depends(get_session)]):
 
 @router.post("/definitions", response_model=DefinitionResponse, status_code=201)
 def create_definition(body: DefinitionCreate, request: Request,
-                      db: Annotated[Session, Depends(get_session)]):
+                      db: Annotated[Session, Depends(get_session)],
+                      project_id: Annotated[int, Depends(get_active_project_id)]):
     try:
         params = body.model_dump()
         params["template_blocks"] = (
             json.dumps(params.get("template_blocks"))
             if params.get("template_blocks") is not None else None
         )
+        params["project_id"] = project_id
         new_id = db.execute(text("""
             INSERT INTO report_definitions
                 (name, description, category, report_type, template_html,
                  template_mode, template_blocks,
                  page_size, orientation, report_code, area, equipment,
-                 owner_dept, enabled)
+                 owner_dept, enabled, project_id)
             VALUES (:name, :description, :category, :report_type, :template_html,
                     :template_mode, CAST(:template_blocks AS JSONB),
                     :page_size, :orientation, :report_code, :area, :equipment,
-                    :owner_dept, :enabled)
+                    :owner_dept, :enabled, :project_id)
             RETURNING id
         """), params).scalar_one()
         db.commit()
     except IntegrityError as e:
         db.rollback()
         raise _integrity(e, "report definition")
+    # Auto-bind any tags referenced in the blocks into the Data tab so they
+    # resolve at render time (keeps the Data tab a complete tag manifest).
+    if _ensure_report_tags(db, new_id, collect_block_tag_ids(body.template_blocks or [])):
+        db.commit()
     audit(AuditEvent(action="report_def.create", target_type="report_definition",
                      target_id=new_id, target_label=body.name,
                      summary=f"Created report '{body.name}' ({body.category})",
@@ -357,6 +387,10 @@ def update_definition(def_id: int, body: DefinitionUpdate, request: Request,
     audit(AuditEvent(action="report_def.update", target_type="report_definition",
                      target_id=def_id, summary=f"Updated report definition {def_id}",
                      details=fields), request)
+    # Auto-bind newly referenced tags when the blocks were part of this update.
+    if "template_blocks" in body.model_dump(exclude_unset=True) and body.template_blocks:
+        if _ensure_report_tags(db, def_id, collect_block_tag_ids(body.template_blocks)):
+            db.commit()
     return _def_row(db, def_id)
 
 
@@ -377,29 +411,32 @@ def delete_definition(def_id: int, request: Request,
 # Triggers
 # ===========================================================================
 @router.get("/triggers", response_model=list[TriggerResponse])
-def list_triggers(db: Annotated[Session, Depends(get_session)]):
+def list_triggers(db: Annotated[Session, Depends(get_session)],
+                  project_id: Annotated[int, Depends(get_active_project_id)]):
     rows = db.execute(text(
-        "SELECT * FROM report_triggers ORDER BY owner_report_id NULLS FIRST, name"
-    )).mappings().all()
+        "SELECT * FROM report_triggers WHERE project_id = :pid "
+        "ORDER BY owner_report_id NULLS FIRST, name"
+    ), {"pid": project_id}).mappings().all()
     return [TriggerResponse(**dict(r)) for r in rows]
 
 
 @router.post("/triggers", response_model=TriggerResponse, status_code=201)
 def create_trigger(body: TriggerCreate, request: Request,
-                   db: Annotated[Session, Depends(get_session)]):
+                   db: Annotated[Session, Depends(get_session)],
+                   project_id: Annotated[int, Depends(get_active_project_id)]):
     try:
         new_id = db.execute(text("""
             INSERT INTO report_triggers
                 (name, description, trigger_type, owner_report_id, period,
                  at_minute, at_time_min, day_of_month, month_of_year,
-                 day_of_week, days_of_week, interval_minutes, cron_expr,
-                 tag_id, tag_edge, tag_op, tag_value, tag_expr, enabled)
+                 day_of_week, days_of_week, interval_minutes, cron_expr, run_at,
+                 tag_id, tag_edge, tag_op, tag_value, tag_expr, enabled, project_id)
             VALUES (:name, :description, :trigger_type, :owner_report_id, :period,
                     :at_minute, :at_time_min, :day_of_month, :month_of_year,
-                    :day_of_week, :days_of_week, :interval_minutes, :cron_expr,
-                    :tag_id, :tag_edge, :tag_op, :tag_value, :tag_expr, :enabled)
+                    :day_of_week, :days_of_week, :interval_minutes, :cron_expr, :run_at,
+                    :tag_id, :tag_edge, :tag_op, :tag_value, :tag_expr, :enabled, :project_id)
             RETURNING id
-        """), body.model_dump()).scalar_one()
+        """), {**body.model_dump(), "project_id": project_id}).scalar_one()
         db.commit()
     except IntegrityError as e:
         db.rollback()
@@ -460,21 +497,25 @@ def delete_trigger(trig_id: int, request: Request,
 # Destinations
 # ===========================================================================
 @router.get("/destinations", response_model=list[DestinationResponse])
-def list_destinations(db: Annotated[Session, Depends(get_session)]):
-    rows = db.execute(text("SELECT * FROM report_destinations ORDER BY name")).mappings().all()
+def list_destinations(db: Annotated[Session, Depends(get_session)],
+                      project_id: Annotated[int, Depends(get_active_project_id)]):
+    rows = db.execute(text(
+        "SELECT * FROM report_destinations WHERE project_id = :pid ORDER BY name"
+    ), {"pid": project_id}).mappings().all()
     return [DestinationResponse(**dict(r)) for r in rows]
 
 
 @router.post("/destinations", response_model=DestinationResponse, status_code=201)
 def create_destination(body: DestinationCreate, request: Request,
-                       db: Annotated[Session, Depends(get_session)]):
+                       db: Annotated[Session, Depends(get_session)],
+                       project_id: Annotated[int, Depends(get_active_project_id)]):
     try:
         new_id = db.execute(text("""
             INSERT INTO report_destinations
-                (name, description, dest_type, target, enabled, owner_report_id, default_fmts)
-            VALUES (:name, :description, :dest_type, :target, :enabled, :owner_report_id, :default_fmts)
+                (name, description, dest_type, target, enabled, owner_report_id, default_fmts, project_id)
+            VALUES (:name, :description, :dest_type, :target, :enabled, :owner_report_id, :default_fmts, :project_id)
             RETURNING id
-        """), body.model_dump()).scalar_one()
+        """), {**body.model_dump(), "project_id": project_id}).scalar_one()
         db.commit()
     except IntegrityError as e:
         db.rollback()
@@ -683,6 +724,42 @@ def _saved_report_tag_ids(db, def_id: int) -> list[int]:
     return [r[0] for r in rows]
 
 
+def _ensure_report_tags(db, def_id: int, tag_ids: list[int]) -> int:
+    """Auto-bind block-referenced tags that are missing from the Data tab.
+
+    Adds rows to report_tags with the server defaults (data_function='latest',
+    quality_rule='all'). Never removes or alters existing bindings, and skips
+    ids that aren't real, non-deleted tags so a save can't fail on a stale id.
+    Returns the number of bindings added. Caller commits.
+    """
+    if not tag_ids:
+        return 0
+    valid = {r[0] for r in db.execute(
+        text("SELECT id FROM tags WHERE id = ANY(:ids) AND deleted_at IS NULL"),
+        {"ids": list(set(tag_ids))}).fetchall()}
+    existing = {r[0] for r in db.execute(
+        text("SELECT tag_id FROM report_tags WHERE report_id = :r"),
+        {"r": def_id}).fetchall()}
+    seen: set[int] = set()
+    missing: list[int] = []
+    for t in tag_ids:
+        if t in valid and t not in existing and t not in seen:
+            seen.add(t)
+            missing.append(t)
+    if not missing:
+        return 0
+    pos = int(db.execute(text(
+        "SELECT COALESCE(MAX(position), -1) FROM report_tags WHERE report_id = :r"),
+        {"r": def_id}).scalar() or -1)
+    for t in missing:
+        pos += 1
+        db.execute(text("""
+            INSERT INTO report_tags (report_id, tag_id, position)
+            VALUES (:r, :t, :p) ON CONFLICT (report_id, tag_id) DO NOTHING
+        """), {"r": def_id, "t": t, "p": pos})
+    return len(missing)
+
+
 @router.post("/definitions/{def_id}/render")
 def render_definition(
     def_id: int,
@@ -736,10 +813,11 @@ def render_definition(
 
     template_str = row["template_html"]
     if mode == "blocks" and blocks:
-        template_str = compile_blocks(blocks, row["page_size"], row["orientation"], get_default_style(db))
-        _bc = build_block_context(blocks, ctx.get("tags_list") or [])
+        template_str = compile_blocks(blocks, row["page_size"], row["orientation"], get_default_style(db), watermark=_iv_watermark(db, ctx))
+        _bc = build_block_context(blocks, ctx.get("tags_list") or [], db=db, window=window)
         ctx["tables"] = _bc["tables"]
         ctx["charts"] = _bc["charts"]
+        ctx["stats"] = _bc["stats"]
 
     out_bytes: bytes = b""
     media = "application/pdf"
@@ -763,19 +841,47 @@ def render_definition(
         status, err = "error", str(e)
 
     # Record the attempt either way (audit + history), with the actual fmt.
+    # Phase RM.3 — persist the rendered file to the archive so the report is
+    # viewable + downloadable later in Report Manager (mirrors the scheduler).
+    archive_fp = None
+    if status == "ok" and out_bytes:
+        try:
+            import os as _os
+            import logging as _logging
+            from pathlib import Path as _Path
+            _arch = _Path(_os.getenv("REPORT_ARCHIVE_DIR", "/var/lib/induvista/reports"))
+            _arch.mkdir(parents=True, exist_ok=True)
+            _safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in row["name"])
+            _fp = _arch / f"{_safe}_{snapshot_at.strftime('%Y%m%d_%H%M%S')}.{ext}"
+            _fp.write_bytes(out_bytes)
+            archive_fp = str(_fp)
+        except Exception as _e:  # archiving must never fail the render
+            import logging as _logging
+            _logging.getLogger(__name__).warning(
+                "report '%s': on-demand archive write failed: %s", row["name"], _e)
+    _chk = (sha256_bytes(out_bytes) if status == "ok" else None)
+    _sig = sign_digest(_chk) if _chk else None
     db.execute(text("""
         INSERT INTO report_records
             (report_id, report_name, category, trigger_kind, snapshot_at,
-             period_start, period_end, fmt, byte_size, status, error)
-        VALUES (:rid, :name, :cat, 'manual', :snap, :ps, :pe, :fmt, :size, :status, :err)
+             period_start, period_end, fmt, file_path, byte_size, status, error, checksum,
+             signature, sig_algorithm, sig_key_fingerprint, signed_at)
+        VALUES (:rid, :name, :cat, 'manual', :snap, :ps, :pe, :fmt, :fp, :size, :status, :err, :chk,
+                :sig, :sigalg, :sigfp,
+                CASE WHEN :sig IS NULL THEN NULL ELSE now() END)
     """), {
         "rid": def_id, "name": row["name"], "cat": row["category"],
         "snap": snapshot_at,
         "ps": (window[0] if window else None),
         "pe": (window[1] if window else None),
         "fmt": format,
+        "fp": archive_fp,
         "size": (len(out_bytes) if status == "ok" else None),
         "status": status, "err": err,
+        "chk": _chk,
+        "sig": (_sig["signature"] if _sig else None),
+        "sigalg": (_sig["algorithm"] if _sig else None),
+        "sigfp": (_sig["key_fingerprint"] if _sig else None),
     })
     record_job(db, report_id=def_id, report_name=row["name"], trigger_kind="on_demand",
                revision_id=active_rev_id, formats=format,
@@ -829,6 +935,12 @@ def preview_definition(def_id: int, body: PreviewBody,
     tz_name = settings.app_timezone
     ref = _dt.now(_ZoneInfo("UTC"))
     tag_ids = list(body.tag_ids) if body.tag_ids else _saved_report_tag_ids(db, def_id)
+    # Resolve tags referenced in the (possibly unsaved) blocks too, so editors
+    # see live data for cells they just added before binding them in the Data tab.
+    if body.template_blocks:
+        for tid in collect_block_tag_ids(body.template_blocks):
+            if tid not in tag_ids:
+                tag_ids.append(tid)
     try:
         ctx, _window = resolve_report_context(db, def_id, tz_name, ref, tag_ids, force_live=True)
     except ValueError as e:
@@ -846,10 +958,11 @@ def preview_definition(def_id: int, body: PreviewBody,
     if mode == "blocks":
         if not blocks:
             raise HTTPException(400, "Nothing to preview — this report has no blocks yet.")
-        template_str = compile_blocks(blocks, body.page_size, body.orientation, get_default_style(db))
-        _bc = build_block_context(blocks, ctx.get("tags_list") or [])
+        template_str = compile_blocks(blocks, body.page_size, body.orientation, get_default_style(db), watermark=_iv_watermark(db, ctx))
+        _bc = build_block_context(blocks, ctx.get("tags_list") or [], db=db, window=_window)
         ctx["tables"] = _bc["tables"]
         ctx["charts"] = _bc["charts"]
+        ctx["stats"] = _bc["stats"]
     else:
         template_str = body.template_html or ""
         if not template_str.strip():
@@ -979,12 +1092,13 @@ class BindingsBody(BaseModel):
 def get_bindings(def_id: int, db: Annotated[Session, Depends(get_session)]):
     """Full per-tag binding config for the report, in display order."""
     rows = db.execute(text("""
-        SELECT rt.tag_id, t.name AS tag_name, rt.position, rt.alias, rt.display_name,
+        SELECT rt.tag_id, t.name AS tag_name, d.name AS device_name, rt.position, rt.alias, rt.display_name,
                rt.unit_id, rt.data_function, rt.quality_rule, rt.missing_action,
                rt.bad_action, rt.decimal_places, rt.value_format, rt.low_limit,
                rt.high_limit, rt.group_name, rt.required
         FROM report_tags rt
         LEFT JOIN tags t ON t.id = rt.tag_id
+        LEFT JOIN devices d ON d.id = t.device_id
         WHERE rt.report_id = :r
         ORDER BY rt.position, rt.tag_id
     """), {"r": def_id}).mappings().all()
@@ -1117,6 +1231,21 @@ def activate_report_revision(def_id: int, rev_id: int, request: Request,
     Phase B5: activation requires the 'approver' role (or higher). Drafting and
     editing remain at engineer+; only the act of making a revision live is gated.
     """
+    # Phase B-ESIG.2 - block activation unless the revision carries a complete,
+    # intact, content-bound e-signature chain. Enabled via system_settings
+    # 'esig.require_report_signoff' (default off preserves prior behavior).
+    _ex = get_revision(db, rev_id)  # Phase B-ESIG.3 - existence check before the sign-off gate
+    if _ex is None or _ex.get("report_id") != def_id:
+        raise HTTPException(404, f"Revision {rev_id} not found for report {def_id}.")
+    if report_signoff_required(db):
+        _st = signing_state(db, "report_revision", rev_id)
+        if not (_st["fully_signed"] and _st["chain_intact"] and _st["content_unchanged"]):
+            _why = signoff_block_reason(_st)
+            audit(AuditEvent(action="report.revision.activate.denied",
+                             target_type="report_definition", target_id=def_id,
+                             summary=f"Activation blocked (e-sig): {_why}",
+                             status="denied", error_message=_why), request)
+            raise HTTPException(409, f"Activation blocked: {_why}")
     rev, err = activate_revision(db, def_id, rev_id, user.username, settings.app_timezone)
     if err == "not_found":
         raise HTTPException(404, f"Revision {rev_id} not found for report {def_id}.")
@@ -1146,6 +1275,74 @@ def list_report_jobs(def_id: int, db: Annotated[Session, Depends(get_session)],
 def list_recent_jobs(db: Annotated[Session, Depends(get_session)],
                      limit: Annotated[int, Query(ge=1, le=500)] = 50):
     return list_jobs(db, None, limit)
+
+
+@router.get("/jobs/{job_id}/stages")
+def list_report_job_stages(job_id: int, db: Annotated[Session, Depends(get_session)]):
+    """Per-stage generation telemetry for one job (resolve/data/render/deliver)."""
+    from app.services.report_jobs import list_stages
+    return list_stages(db, job_id)
+
+
+@router.get("/stage-summary")
+def report_stage_summary(
+    db: Annotated[Session, Depends(get_session)],
+    limit_runs: Annotated[int, Query(ge=1, le=2000)] = 300,
+):
+    """Per (report, stage) aggregate over the most recent runs — drives the
+    Reports x Stage heatmap. One GROUP BY; read-only."""
+    rows = db.execute(text("""
+        WITH recent AS (
+            SELECT id, report_id, report_name
+            FROM report_jobs ORDER BY id DESC LIMIT :lim
+        )
+        SELECT r.report_id, r.report_name, s.stage,
+               COUNT(*)                                       AS runs,
+               COALESCE(SUM((s.status = 'ok')::int), 0)       AS ok,
+               COALESCE(SUM((s.status = 'error')::int), 0)    AS err,
+               COALESCE(SUM((s.status = 'partial')::int), 0)  AS partial,
+               AVG(s.ms)::int                                 AS avg_ms,
+               MAX(s.ms)                                      AS max_ms,
+               COALESCE(SUM(s.bytes), 0)                      AS total_bytes
+        FROM report_job_stages s
+        JOIN recent r ON r.id = s.job_id
+        GROUP BY r.report_id, r.report_name, s.stage
+        ORDER BY r.report_name, s.stage
+    """), {"lim": limit_runs}).mappings().all()
+    return [dict(r) for r in rows]
+
+
+@router.get("/next-due")
+def reports_next_due(db: Annotated[Session, Depends(get_session)]):
+    """Next scheduled fire per (report, timed trigger) — drives the countdown."""
+    import os
+    from app.workers.report_schedule import next_instant
+    tz = _ZoneInfo(os.getenv("APP_TIMEZONE", "UTC"))
+    now = _dt.now(tz)
+    rows = db.execute(text("""
+        SELECT t.id AS trigger_id, t.name AS trigger_name, t.trigger_type,
+               t.period, t.interval_minutes, t.day_of_week, t.days_of_week,
+               t.cron_expr, t.at_time_min, t.at_minute, t.day_of_month,
+               t.month_of_year, t.run_at,
+               s.report_id, d.name AS report_name, s.last_fired_at
+        FROM report_trigger_state s
+        JOIN report_triggers t ON t.id = s.trigger_id
+        JOIN report_definitions d ON d.id = s.report_id
+        WHERE t.trigger_type = 'timed'
+    """)).mappings().all()
+    out = []
+    for r in rows:
+        try:
+            nd = next_instant(dict(r), now, r.get("last_fired_at"))
+        except Exception:
+            nd = None
+        out.append({
+            "report_id": r["report_id"], "report_name": r["report_name"],
+            "trigger_id": r["trigger_id"], "trigger_name": r["trigger_name"],
+            "last_fired_at": r["last_fired_at"].isoformat() if r["last_fired_at"] else None,
+            "next_due": nd.isoformat() if nd else None,
+        })
+    return out
 
 
 # ===========================================================================
@@ -1257,3 +1454,5 @@ def delete_batch(batch_id: int, request: Request,
     audit(AuditEvent(action="report.batch.delete", target_type="report_batch",
                      target_id=batch_id, summary=f"Deleted batch {batch_id}"), request)
     return Response(status_code=204)
+
+

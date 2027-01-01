@@ -60,6 +60,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from app.auth import get_active_project_id
 from app.db import get_session
 
 
@@ -296,6 +297,7 @@ def _load_source_response(db: Session, source_id: int) -> OpcSourceResponse:
 def create_opc_source(
     body: OpcSourceCreate,
     db: Annotated[Session, Depends(get_session)],
+    project_id: Annotated[int, Depends(get_active_project_id)],
 ):
     """Create an OPC UA source. Atomically creates the backing
     channel + device too — all three rows commit together or the
@@ -328,15 +330,16 @@ def create_opc_source(
     # ── synthetic channel ────────────────────────────────────────
     channel_id = db.execute(text("""
         INSERT INTO channels (name, description, transport,
-                              protocol_connector_id, enabled,
+                              protocol_connector_id, enabled, project_id,
                               created_at, updated_at)
-        VALUES (:name, :desc, 'tcp', :pc, TRUE, now(), now())
+        VALUES (:name, :desc, 'tcp', :pc, TRUE, :project_id, now(), now())
         RETURNING id
     """), {
         "name": synth_name,
         "desc": f"Synthetic channel for OPC UA source {body.name!r}. "
                 f"Created automatically — do not edit.",
         "pc": pc_id,
+        "project_id": project_id,
     }).scalar()
 
     # ── synthetic device ─────────────────────────────────────────
@@ -367,12 +370,12 @@ def create_opc_source(
             name, description, endpoint, security_policy,
             username, password, publishing_interval_ms,
             reconnect_min_sec, reconnect_max_sec, is_enabled,
-            channel_id, device_id, trust_server_timestamp,
+            channel_id, device_id, trust_server_timestamp, project_id,
             created_at, updated_at
         ) VALUES (
             :name, :description, :endpoint, :security_policy,
             :username, :password, :pim, :rmin, :rmax, :enabled,
-            :ch, :dev, :trust_ts, now(), now()
+            :ch, :dev, :trust_ts, :project_id, now(), now()
         )
         RETURNING id
     """), {
@@ -389,6 +392,7 @@ def create_opc_source(
         "ch": channel_id,
         "dev": device_id,
         "trust_ts": body.trust_server_timestamp,
+        "project_id": project_id,
     }).scalar()
 
     db.commit()
@@ -398,6 +402,7 @@ def create_opc_source(
 @router.get("", response_model=list[OpcSourceResponse])
 def list_opc_sources(
     db: Annotated[Session, Depends(get_session)],
+    project_id: Annotated[int, Depends(get_active_project_id)],
 ):
     # Phase OPC-web.2.1 hotfix: see _load_source_response docstring above
     # for why last_sample_at reads from latest_tag_values rather than
@@ -415,8 +420,9 @@ def list_opc_sources(
                 JOIN opc_tag_mappings m ON ltv.tag_id = m.tag_id
                 WHERE m.opc_source_id = s.id) AS last_sample_at
         FROM opc_sources s
+        WHERE s.project_id = :pid
         ORDER BY s.name
-    """)).mappings().all()
+    """), {"pid": project_id}).mappings().all()
     return [OpcSourceResponse(**dict(r)) for r in rows]
 
 

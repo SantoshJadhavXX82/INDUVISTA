@@ -34,6 +34,9 @@ from app.services.report_defaults import get_default_style
 from app.services.report_render import render_report
 from app.services.report_formats import render_html, build_report_data, to_json, to_xml
 from app.services.report_aggregate import resolve_report_context
+from app.utils.timezone import get_app_timezone
+from app.utils.integrity import sha256_file
+from app.utils.signing import sign_digest
 from app.services.report_revisions import effective_definition, document_header
 from app.services.report_jobs import record_job
 from app.workers.report_schedule import due_instant, tag_condition_fires
@@ -80,7 +83,7 @@ def _load_jobs(db) -> list[dict[str, Any]]:
         SELECT d.id AS report_id, d.name AS report_name, d.category,
                t.id AS trigger_id, t.trigger_type, t.period,
                t.at_minute, t.at_time_min, t.day_of_month, t.month_of_year,
-               t.day_of_week, t.interval_minutes, t.cron_expr,
+               t.day_of_week, t.interval_minutes, t.cron_expr, t.run_at,
                t.tag_id, t.tag_edge, t.tag_op, t.tag_value, t.tag_expr,
                s.last_fired_at, s.last_seen_value
         FROM report_definitions d
@@ -89,6 +92,8 @@ def _load_jobs(db) -> list[dict[str, Any]]:
         LEFT JOIN report_trigger_state s
                ON s.report_id = d.id AND s.trigger_id = t.id
         WHERE d.enabled = true AND t.enabled = true
+          -- Multi-Project: archived projects do not fire reports.
+          AND d.project_id NOT IN (SELECT id FROM projects WHERE status = 'archived')
     """)
     return [dict(r._mapping) for r in db.execute(sql)]
 
@@ -167,6 +172,7 @@ def _render_one(fmt: str, dm, ctx: dict[str, Any], default_style: dict | None = 
         _bc = build_block_context(blocks, ctx.get("tags_list") or [])
         ctx["tables"] = _bc["tables"]
         ctx["charts"] = _bc["charts"]
+        ctx["stats"] = _bc["stats"]
     if fmt == "pdf":
         if not tmpl.strip():
             raise ValueError("pdf requested but report has no template")
@@ -187,19 +193,27 @@ def _record(db, job: dict[str, Any], trigger_kind: str, snapshot_at: datetime,
             file_path: Optional[str] = None, byte_size: Optional[int] = None,
             error: Optional[str] = None) -> None:
     """Insert one report_records row — one per delivered/attempted format."""
+    checksum = sha256_file(file_path) if (status == "ok" and file_path) else None
+    sig = sign_digest(checksum) if checksum else None
     db.execute(text("""
         INSERT INTO report_records
             (report_id, report_name, category, trigger_id, trigger_kind,
              snapshot_at, period_start, period_end, fmt, file_path, byte_size,
-             status, error)
+             status, error, checksum,
+             signature, sig_algorithm, sig_key_fingerprint, signed_at)
         VALUES (:rid, :rn, :cat, :tid, :tk, :snap, :ps, :pe, :fmt, :fp, :sz,
-                :st, :err)
+                :st, :err, :chk,
+                :sig, :sigalg, :sigfp,
+                CASE WHEN :sig IS NULL THEN NULL ELSE now() END)
     """), {"rid": job["report_id"], "rn": job["report_name"],
            "cat": job.get("category"), "tid": job.get("trigger_id"),
            "tk": trigger_kind, "snap": snapshot_at,
            "ps": job.get("_period_start"), "pe": job.get("_period_end"),
            "fmt": fmt, "fp": file_path, "sz": byte_size, "st": status,
-           "err": error})
+           "err": error, "chk": checksum,
+           "sig": (sig["signature"] if sig else None),
+           "sigalg": (sig["algorithm"] if sig else None),
+           "sigfp": (sig["key_fingerprint"] if sig else None)})
 
 
 # --------------------------------------------------------------- render+deliver
@@ -221,6 +235,13 @@ def _fire(db, job: dict[str, Any], tz: ZoneInfo, snapshot_at: datetime,
     active_rev_id = None
     catastrophic = False
     cat_err: Optional[str] = None
+    # Per-stage telemetry (resolve/data/render/deliver). Collection is additive
+    # and the write (in finally) is wrapped so it can never break generation.
+    stages: list[dict[str, Any]] = []
+    _stage = "resolve"
+    rnd_n = rnd_bytes = rnd_ms = rnd_err = 0
+    dlv_n = dlv_bytes = dlv_ms = dlv_err = 0
+    _t_resolve = time.monotonic()
 
     try:
         # build the definition + context, render once, deliver to each dest.
@@ -231,7 +252,16 @@ def _fire(db, job: dict[str, Any], tz: ZoneInfo, snapshot_at: datetime,
         active_rev_id = db.execute(text(
             "SELECT active_revision_id FROM report_definitions WHERE id = :rid"),
             {"rid": report_id}).scalar()
-        ctx, window = resolve_report_context(db, report_id, APP_TZ, snapshot_at, tag_ids)
+        stages.append({"seq": 1, "stage": "resolve", "status": "ok", "n": 1,
+                       "bytes": None, "ms": int((time.monotonic() - _t_resolve) * 1000),
+                       "detail": (f"revision {active_rev_id}" if active_rev_id else "live")})
+        _stage = "data"
+        _t_data = time.monotonic()
+        ctx, window = resolve_report_context(db, report_id, tz.key, snapshot_at, tag_ids)
+        stages.append({"seq": 2, "stage": "data", "status": "ok", "n": len(tag_ids),
+                       "bytes": None, "ms": int((time.monotonic() - _t_data) * 1000),
+                       "detail": f"{len(tag_ids)} tag(s)"})
+        _stage = "render"
         # Carry the computed window so _record persists it on every row.
         job["_period_start"] = window[0] if window else None
         job["_period_end"] = window[1] if window else None
@@ -261,7 +291,11 @@ def _fire(db, job: dict[str, Any], tz: ZoneInfo, snapshot_at: datetime,
                 # Render each format at most once across all destinations.
                 try:
                     if fmt not in rendered:
+                        _tr = time.monotonic()
                         rendered[fmt] = _render_one(fmt, dm, ctx, get_default_style(db))
+                        rnd_ms += int((time.monotonic() - _tr) * 1000)
+                        rnd_n += 1
+                        rnd_bytes += len(rendered[fmt][0])
                     payload, ext = rendered[fmt]
                 except _UnsupportedFormat as exc:
                     # e.g. csv — no serializer yet. Log + skip without a record,
@@ -270,6 +304,7 @@ def _fire(db, job: dict[str, Any], tz: ZoneInfo, snapshot_at: datetime,
                              report_name, exc, d.get("name"))
                     continue
                 except Exception as exc:
+                    rnd_err += 1
                     log.exception("report '%s': render %s failed", report_name, fmt)
                     _record(db, job, trigger_kind, snapshot_at, fmt=fmt,
                             status="error", error=str(exc)[:500])
@@ -277,6 +312,7 @@ def _fire(db, job: dict[str, Any], tz: ZoneInfo, snapshot_at: datetime,
 
                 # Deliver with the format-correct file extension.
                 try:
+                    _td = time.monotonic()
                     out_dir = Path(d["target"]); out_dir.mkdir(parents=True, exist_ok=True)
                     out_path = out_dir / f"{safe}_{stamp}.{ext}"
                     dtype = d.get("dest_type")
@@ -291,7 +327,11 @@ def _fire(db, job: dict[str, Any], tz: ZoneInfo, snapshot_at: datetime,
                         _record(db, job, trigger_kind, snapshot_at, fmt=fmt,
                                 status="error", error=f"unknown dest_type '{dtype}'")
                         continue
+                    dlv_ms += int((time.monotonic() - _td) * 1000)
+                    dlv_n += 1
+                    dlv_bytes += len(payload)
                 except Exception as exc:
+                    dlv_err += 1
                     log.exception("report '%s': deliver %s to '%s' failed",
                                   report_name, fmt, d.get("name"))
                     _record(db, job, trigger_kind, snapshot_at, fmt=fmt,
@@ -303,10 +343,22 @@ def _fire(db, job: dict[str, Any], tz: ZoneInfo, snapshot_at: datetime,
                 log.info("report '%s' fired (%s) -> %s [%s] (%d bytes)",
                          report_name, trigger_kind, out_path, fmt, len(payload))
 
+        stages.append({"seq": 3, "stage": "render",
+                       "status": ("ok" if not rnd_err else ("partial" if rnd_n else "error")),
+                       "n": rnd_n, "bytes": (rnd_bytes or None), "ms": (rnd_ms or None),
+                       "detail": (f"{rnd_err} render error(s)" if rnd_err else None)})
+        stages.append({"seq": 4, "stage": "deliver",
+                       "status": ("ok" if not dlv_err else ("partial" if dlv_n else "error")),
+                       "n": dlv_n, "bytes": (dlv_bytes or None), "ms": (dlv_ms or None),
+                       "detail": (f"{dlv_err} deliver error(s)" if dlv_err else None)})
+
     except Exception as e:
         log.exception("report '%s' render/deliver failed", report_name)
         catastrophic = True
         cat_err = str(e)[:500]
+        _seq = {"resolve": 1, "data": 2, "render": 3, "deliver": 4}.get(_stage, 0)
+        stages.append({"seq": _seq, "stage": _stage, "status": "error",
+                       "n": 0, "bytes": None, "ms": None, "detail": cat_err})
         db.execute(text("""
             INSERT INTO report_records
                 (report_id, report_name, category, trigger_id, trigger_kind,
@@ -337,13 +389,18 @@ def _fire(db, job: dict[str, Any], tz: ZoneInfo, snapshot_at: datetime,
             "WHERE report_id = :rid AND snapshot_at = :snap"
         ), {"rid": report_id, "snap": snapshot_at}).all()
         fmts = ",".join(sorted(f[0] for f in fmt_rows if f[0])) or None
-        record_job(db, report_id=report_id, report_name=report_name,
+        job_id = record_job(db, report_id=report_id, report_name=report_name,
                    trigger_kind=trigger_kind, revision_id=active_rev_id, formats=fmts,
                    status=job_status, snapshot_at=snapshot_at,
                    period_start=job.get("_period_start"),
                    period_end=job.get("_period_end"),
                    error=(cat_err if catastrophic else None),
                    started_at=started_at, finished_at=datetime.now(tz))
+        try:
+            from app.services.report_jobs import record_stages
+            record_stages(db, job_id, stages)
+        except Exception:
+            log.exception("report '%s': failed to record stage telemetry", report_name)
 
 
 # ------------------------------------------------------------------------- loop
@@ -360,11 +417,28 @@ def _tick(db, tz: ZoneInfo) -> int:
                 if lfa is not None and due <= lfa:
                     continue  # already fired this instant
                 # optional stale-catchup guard
-                if MAX_CATCHUP_MIN > 0:
+                if MAX_CATCHUP_MIN > 0 and job.get("run_at") is None:
                     age_min = (now - due).total_seconds() / 60.0
                     if age_min > MAX_CATCHUP_MIN:
-                        log.info("report '%s': skipping stale due instant %s (%.0fm old)",
-                                 job["report_name"], due, age_min)
+                        # Missed-report detection: a scheduled occurrence came due
+                        # while the scheduler was down/behind and is now too stale to
+                        # run. Record it as a 'missed' job so it shows in the run
+                        # history (GET /jobs) — but do NOT generate or backfill it.
+                        log.warning("report '%s': MISSED due instant %s (%.0fm old > %.0fm); recording, not generating",
+                                    job["report_name"], due, age_min, MAX_CATCHUP_MIN)
+                        try:
+                            record_job(db, report_id=job["report_id"],
+                                       report_name=job["report_name"],
+                                       trigger_kind="timed", revision_id=None,
+                                       formats=None, status="missed", snapshot_at=due,
+                                       period_start=None, period_end=None,
+                                       error=(f"Missed: due {due.isoformat()} was "
+                                              f"{age_min:.0f}m stale (> {MAX_CATCHUP_MIN:.0f}m "
+                                              f"catch-up window); not generated."),
+                                       started_at=None, finished_at=None)
+                        except Exception:
+                            log.exception("report '%s': failed to record missed job",
+                                          job["report_name"])
                         _upsert_state(db, job["report_id"], job["trigger_id"],
                                       last_fired_at=due)
                         db.commit()
@@ -395,6 +469,14 @@ def _tick(db, tz: ZoneInfo) -> int:
     return fired
 
 
+def _resolve_tz() -> ZoneInfo:
+    """Current plant timezone (DB-backed, 60s-cached) with UTC fallback."""
+    try:
+        return ZoneInfo(get_app_timezone())
+    except Exception:
+        return ZoneInfo("UTC")
+
+
 def run() -> None:
     logging.basicConfig(
         level=logging.INFO,
@@ -409,14 +491,8 @@ def run() -> None:
         return
 
     _install_sig_handlers()
-    try:
-        tz = ZoneInfo(APP_TZ)
-    except Exception:
-        log.warning("bad APP_TIMEZONE '%s'; falling back to UTC", APP_TZ)
-        tz = ZoneInfo("UTC")
-
     log.info("report_scheduler starting (tick=%.0fs, tz=%s, max_catchup=%.0fm)",
-             TICK_SEC, APP_TZ, MAX_CATCHUP_MIN)
+             TICK_SEC, get_app_timezone(), MAX_CATCHUP_MIN)
 
     if WARMUP_SEC > 0:
         _responsive_sleep(WARMUP_SEC)
@@ -428,7 +504,7 @@ def run() -> None:
         cycle_start = time.monotonic()
         try:
             with SessionLocal() as db:
-                n = _tick(db, tz)
+                n = _tick(db, _resolve_tz())
                 if n:
                     log.info("tick fired %d report(s)", n)
         except Exception:

@@ -8,7 +8,9 @@
  */
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Plus, Trash2, AlertCircle, Upload, Download } from "lucide-react";
+import { Plus, Trash2, AlertCircle, Upload, Download, Copy } from "lucide-react";
+import { ConfirmDialog } from "@/components/ConfirmDialog";
+import { toast } from "@/lib/toast";
 import { api, ApiError } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import { type BulkResult } from "@/types/api";
@@ -54,16 +56,11 @@ type RegisterBlock = {
 
 type Device = { id: number; name: string };
 
-const FC_LABELS: Record<number, string> = {
-  1: "FC1 — Coils (read bools)",
-  2: "FC2 — Discrete inputs (read bools)",
-  3: "FC3 — Holding registers (read/write words)",
-  4: "FC4 — Input registers (read words)",
-};
 
 export default function RegisterBlocks() {
   const queryClient = useQueryClient();
   const [editing, setEditing] = useState<RegisterBlock | "new" | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<RegisterBlock | null>(null);
   const [activeDeviceId, setActiveDeviceId] = useState<number | null>(null);
   const [importing, setImporting] = useState(false);
 
@@ -72,6 +69,25 @@ export default function RegisterBlocks() {
     queryFn: () => api.get<RegisterBlock[]>("/register-blocks"),
   });
 
+  const duplicate = useMutation({
+    mutationFn: (id: number) => api.post(`/register-blocks/${id}/duplicate`, {}),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["register-blocks"] });
+      toast.success("Register block duplicated");
+    },
+    onError: (e: Error) =>
+      toast.error((e as { detail?: string }).detail ?? e.message),
+  });
+  const del = useMutation({
+    mutationFn: (id: number) => api.delete(`/register-blocks/${id}`),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["register-blocks"] });
+      toast.success("Register block deleted");
+      setPendingDelete(null);
+    },
+    onError: (e: Error) =>
+      toast.error((e as { detail?: string }).detail ?? e.message),
+  });
   const devices = useQuery({
     queryKey: ["devices"],
     queryFn: () => api.get<Device[]>("/devices"),
@@ -134,6 +150,7 @@ export default function RegisterBlocks() {
                 <TableHead className="text-right">Start</TableHead>
                 <TableHead className="text-right">Count</TableHead>
                 <TableHead>Status</TableHead>
+                <TableHead className="w-10"></TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -159,6 +176,30 @@ export default function RegisterBlocks() {
                           {b.enabled ? "enabled" : "disabled"}
                         </Badge>
                       </TableCell>
+                      <TableCell onClick={(e) => e.stopPropagation()} className="w-16">
+                        <div className="flex items-center gap-0.5">
+                          <button
+                            type="button"
+                            onClick={() => duplicate.mutate(b.id)}
+                            disabled={duplicate.isPending}
+                            title="Duplicate this block"
+                            className="h-7 w-7 inline-flex items-center justify-center rounded
+                                       hover:bg-secondary text-muted-foreground hover:text-foreground
+                                       disabled:opacity-40"
+                          >
+                            <Copy className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setPendingDelete(b)}
+                            title="Delete this block"
+                            className="h-7 w-7 inline-flex items-center justify-center rounded
+                                       hover:bg-destructive/10 text-muted-foreground hover:text-destructive"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </TableCell>
                     </TableRow>
                   ));
                 }
@@ -176,7 +217,7 @@ export default function RegisterBlocks() {
 
                 return groups.flatMap((g) => [
                   <TableRow key={`hdr-${g.id}`} className="bg-muted/30 hover:bg-muted/30">
-                    <TableCell colSpan={6} className="py-1.5 text-xs font-semibold">
+                    <TableCell colSpan={7} className="py-1.5 text-xs font-semibold">
                       {g.name}
                       <span className="ml-2 font-normal text-muted-foreground tabular-nums">
                         {g.rows.length} block{g.rows.length === 1 ? "" : "s"}
@@ -199,6 +240,30 @@ export default function RegisterBlocks() {
                           {b.enabled ? "enabled" : "disabled"}
                         </Badge>
                       </TableCell>
+                      <TableCell onClick={(e) => e.stopPropagation()} className="w-16">
+                        <div className="flex items-center gap-0.5">
+                          <button
+                            type="button"
+                            onClick={() => duplicate.mutate(b.id)}
+                            disabled={duplicate.isPending}
+                            title="Duplicate this block"
+                            className="h-7 w-7 inline-flex items-center justify-center rounded
+                                       hover:bg-secondary text-muted-foreground hover:text-foreground
+                                       disabled:opacity-40"
+                          >
+                            <Copy className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setPendingDelete(b)}
+                            title="Delete this block"
+                            className="h-7 w-7 inline-flex items-center justify-center rounded
+                                       hover:bg-destructive/10 text-muted-foreground hover:text-destructive"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </TableCell>
                     </TableRow>
                   )),
                 ]);
@@ -211,7 +276,7 @@ export default function RegisterBlocks() {
       <Drawer
         open={editing !== null}
         onClose={() => setEditing(null)}
-        title={editing === "new" ? "New register block" : `Block: ${editing && editing !== "new" ? editing.name : ""}`}
+        title={editing === "new" ? "New register block" : `Block: ${editing ? editing.name : ""}`}
       >
         {editing !== null && (
           <BlockForm
@@ -325,6 +390,21 @@ export default function RegisterBlocks() {
           />
         )}
       </Drawer>
+      <ConfirmDialog
+        open={pendingDelete !== null}
+        title="Delete register block?"
+        description={
+          <>
+            This permanently deletes the register block{" "}
+            <b>{pendingDelete?.name}</b> and its tags. This cannot be undone.
+          </>
+        }
+        confirmLabel="Delete block"
+        severity="destructive"
+        busy={del.isPending}
+        onConfirm={() => pendingDelete && del.mutate(pendingDelete.id)}
+        onCancel={() => setPendingDelete(null)}
+      />
     </div>
   );
 }
@@ -347,12 +427,6 @@ type FormState = {
 };
 
 /** Convert FC numeric → friendly area label. */
-const AREA_LABEL: Record<string, string> = {
-  "1": "Coil",
-  "2": "Discrete Input",
-  "3": "Holding Register",
-  "4": "Input Register",
-};
 
 /** Is this area RW-capable per Modbus spec? */
 function fcAllowsWrite(fc: string): boolean {

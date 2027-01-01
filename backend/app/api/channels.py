@@ -17,6 +17,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.api._helpers import handle_integrity_error, sql_col
+from app.auth import get_active_project_id
 from app.db import get_session
 from app.utils.audit import audit, AuditEvent
 
@@ -63,7 +64,8 @@ class ProtocolConnectorResponse(BaseModel):
 
 _CHANNEL_SELECT = """
     SELECT c.id, c.name, c.description, c.transport,
-           c.protocol_connector_id, pc.code AS protocol_connector, c.enabled
+           c.protocol_connector_id, pc.code AS protocol_connector, c.enabled,
+           c.project_id
     FROM channels c
     JOIN protocol_connectors pc ON pc.id = c.protocol_connector_id
 """
@@ -113,18 +115,23 @@ def list_protocol_connectors(db: Annotated[Session, Depends(get_session)]):
 # ---------------------------------------------------------------------------
 
 @router.get("/channels", response_model=list[ChannelResponse])
-def list_channels(db: Annotated[Session, Depends(get_session)]):
+def list_channels(
+    db: Annotated[Session, Depends(get_session)],
+    project_id: Annotated[int, Depends(get_active_project_id)],
+):
     # Phase OPC-web.2.2.b: hide orphan channels (all devices soft-deleted).
     # Channels with no devices at all stay visible. Admin lookups by ID
     # (GET/PATCH/DELETE /channels/{id}) bypass this filter intentionally.
+    # Multi-Project: scope to the caller's active project.
     rows = db.execute(text(f"""
         SELECT * FROM ({_CHANNEL_SELECT}) ch
-        WHERE (
+        WHERE ch.project_id = :pid
+          AND (
             NOT EXISTS (SELECT 1 FROM devices d WHERE d.channel_id = ch.id)
             OR EXISTS (SELECT 1 FROM devices d WHERE d.channel_id = ch.id AND d.deleted_at IS NULL)
-        )
+          )
         ORDER BY ch.id
-    """)).mappings().all()
+    """), {"pid": project_id}).mappings().all()
     return [dict(r) for r in rows]
 
 
@@ -148,6 +155,7 @@ def create_channel(
     body: ChannelCreate,
     request: Request,
     db: Annotated[Session, Depends(get_session)],
+    project_id: Annotated[int, Depends(get_active_project_id)],
 ):
     target_label = body.name
 
@@ -188,8 +196,8 @@ def create_channel(
     try:
         new_id = db.execute(
             text("""
-                INSERT INTO channels (protocol_connector_id, name, description, transport)
-                VALUES (:pc_id, :name, :description, :transport)
+                INSERT INTO channels (protocol_connector_id, name, description, transport, project_id)
+                VALUES (:pc_id, :name, :description, :transport, :project_id)
                 RETURNING id
             """),
             {
@@ -197,6 +205,7 @@ def create_channel(
                 "name": body.name,
                 "description": body.description,
                 "transport": body.transport,
+                "project_id": project_id,
             },
         ).scalar_one()
         db.commit()
@@ -436,3 +445,53 @@ def delete_channel(
         summary=f"Deleted channel '{existing['name']}' (transport={existing.get('transport')})",
         details={"before": _full_ch(existing)},
     ), request)
+
+
+@router.post("/channels/{channel_id}/duplicate")
+def duplicate_channel(
+    channel_id: int,
+    request: Request,
+    db: Annotated[Session, Depends(get_session)],
+):
+    """Duplicate a network/channel definition under a new "(copy)" name.
+    Copies the protocol connector, transport and description; devices on
+    the channel are not copied (a channel is just the network definition)."""
+    src = db.execute(
+        text("SELECT * FROM channels WHERE id = :id"), {"id": channel_id}
+    ).mappings().first()
+    if src is None:
+        raise HTTPException(404, f"channel {channel_id} not found")
+
+    existing = set(db.execute(text("SELECT name FROM channels")).scalars().all())
+    base = src["name"]
+    new_name = f"{base} (copy)"
+    n = 2
+    while new_name in existing:
+        new_name = f"{base} (copy {n})"
+        n += 1
+
+    params = {
+        "pc_id": src["protocol_connector_id"],
+        "name": new_name,
+        "description": src.get("description"),
+        "transport": src.get("transport"),
+    }
+    try:
+        new_id = db.execute(text("""
+            INSERT INTO channels (protocol_connector_id, name, description, transport)
+            VALUES (:pc_id, :name, :description, :transport)
+            RETURNING id
+        """), params).scalar_one()
+        db.commit()
+    except IntegrityError as e:
+        db.rollback()
+        raise HTTPException(409, f"Could not duplicate channel: {getattr(e, 'orig', e)}")
+
+    audit(AuditEvent(
+        action="channel.duplicate",
+        target_type="channel",
+        target_id=new_id,
+        target_label=new_name,
+        summary=f"Duplicated channel {channel_id} ('{base}') -> {new_id} ('{new_name}')",
+    ), request)
+    return {"id": new_id, "name": new_name}

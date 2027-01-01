@@ -31,6 +31,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.auth import get_active_project_id
 from app.db import get_session
 from app.utils.audit import audit, AuditEvent
 
@@ -128,6 +129,7 @@ def _full_grp(row) -> dict[str, Any]:
 @router.get("", response_model=list[GroupResponse])
 def list_groups(
     db: Annotated[Session, Depends(get_session)],
+    project_id: Annotated[int, Depends(get_active_project_id)],
     group_type: str | None = Query(None),
     enabled: bool | None = Query(None),
     search: str | None = Query(None),
@@ -146,9 +148,9 @@ def list_groups(
             FROM tag_group_memberships
             GROUP BY group_id
         ) usage ON usage.group_id = g.id
-        WHERE TRUE
+        WHERE g.project_id = :pid
     """
-    params: dict[str, object] = {}
+    params: dict[str, object] = {"pid": project_id}
     if group_type is not None:
         sql += " AND g.group_type = :group_type"
         params["group_type"] = group_type
@@ -188,6 +190,7 @@ def create_group(
     body: GroupCreate,
     request: Request,
     db: Annotated[Session, Depends(get_session)],
+    project_id: Annotated[int, Depends(get_active_project_id)],
 ):
     target_label = body.name
 
@@ -195,14 +198,14 @@ def create_group(
         new_id = db.execute(text("""
             INSERT INTO groups (
                 name, description, group_type, parent_group_id,
-                display_order, enabled
+                display_order, enabled, project_id
             )
             VALUES (
                 :name, :description, :group_type, :parent_group_id,
-                :display_order, :enabled
+                :display_order, :enabled, :project_id
             )
             RETURNING id
-        """), body.model_dump()).scalar_one()
+        """), {**body.model_dump(), "project_id": project_id}).scalar_one()
         db.commit()
     except IntegrityError as e:
         db.rollback()

@@ -77,11 +77,13 @@ from app.modbus.status import (
     MODBUS_EXCEPTION_NAMES,
     ST_COMM_TIMEOUT,
     ST_DECODE_FAIL,
+    ST_HOLD_LAST,
     ST_MODBUS_EXCEPTION,
     ST_MODBUS_IO_ERROR,
     ST_RANGE_WARN,
     ST_READ_OK,
     ST_RETRY_EXHAUSTED,
+    ST_SUBSTITUTED,
     ST_TRANSPORT_UNSUPPORTED,
 )
 
@@ -127,6 +129,10 @@ def load_polling_config() -> list[dict]:
                        d.scan_interval_ms,
                        d.request_timeout_ms, d.retry_count,
                        d.reconnect_initial_ms, d.reconnect_max_ms,
+                       d.connection_mode, d.secondary_host, d.secondary_port,
+                       d.secondary_unit_id,
+                       d.fault_mode, d.substitute_value,
+                       d.hold_mode, d.max_hold_sec,
                        d.channel_id,
                        c.transport AS channel_transport,
                        c.enabled   AS channel_enabled
@@ -134,6 +140,8 @@ def load_polling_config() -> list[dict]:
                 JOIN channels c ON c.id = d.channel_id
                 WHERE d.enabled = TRUE
                   AND d.deleted_at IS NULL
+                  AND d.project_id NOT IN (
+                      SELECT id FROM projects WHERE status = 'archived')
                 ORDER BY d.id
             """)).mappings()
         ]
@@ -201,6 +209,12 @@ def _run_stale_check(eng) -> int:
         # This stops healthy tags on slow blocks (e.g. 60s chromatograph
         # blocks) from being swept in the gap between scans, while a dead
         # fast tag still trips at stale_after_sec.
+        # Phase 2c.1 — modbus-scoped. This sweep runs in the MODBUS worker and
+        # must only stale tags it actually polls. Computed tags (calc evaluator)
+        # and OPC tags (opc worker) manage their own freshness on their own
+        # cadence; staling them here falsely flagged healthy computed outputs
+        # as Bad whenever the calc cadence (1-3 min) exceeded their device's
+        # stale_after_sec. The d.protocol LIKE 'modbus%' filter excludes them.
         result = conn.execute(text("""
             UPDATE latest_tag_values lv
             SET st = 64, st_reason = 'STALE'
@@ -208,6 +222,7 @@ def _run_stale_check(eng) -> int:
             JOIN devices d ON d.id = t.device_id
             LEFT JOIN register_blocks b ON b.id = t.register_block_id
             WHERE lv.tag_id = t.id
+              AND d.protocol LIKE 'modbus%'
               AND t.writable = false
               AND lv.st >= 128
               AND lv.time < NOW() - (
@@ -275,13 +290,40 @@ async def replay_loop(
 
             try:
                 await asyncio.to_thread(direct.write_history_only, batch)
+                n = await asyncio.to_thread(buffer.delete, batch)
+                rlog.info("Replayed %d sample(s); %d remaining", n, count - n)
             except Exception as e:
-                rlog.warning("Replay batch failed (%s); %d remain in buffer",
-                             e, len(batch))
-                continue
-
-            n = await asyncio.to_thread(buffer.delete, batch)
-            rlog.info("Replayed %d sample(s); %d remaining", n, count - n)
+                # Bulk write failed. Distinguish a transient Postgres outage
+                # from a genuinely un-writable ("poison") row so one bad sample
+                # can never freeze the whole backlog.
+                if not await asyncio.to_thread(direct.is_healthy):
+                    # PG went down mid-tick -> leave the batch buffered, no loss.
+                    rlog.warning("Replay batch failed (%s); PG unhealthy, %d remain",
+                                 e, len(batch))
+                    continue
+                # PG is healthy -> isolate the bad row(s) by draining one-by-one.
+                rlog.warning("Replay batch failed (%s); isolating bad row(s) one-by-one", e)
+                written = dead = 0
+                for s in batch:
+                    try:
+                        await asyncio.to_thread(direct.write_history_only, [s])
+                        await asyncio.to_thread(buffer.delete, [s])
+                        written += 1
+                    except Exception as row_err:
+                        if not await asyncio.to_thread(direct.is_healthy):
+                            rlog.warning("PG went unhealthy mid-isolation; "
+                                         "%d row(s) left buffered",
+                                         len(batch) - written - dead)
+                            break
+                        # Genuinely un-writable row: dead-letter it (log identity,
+                        # then drop from the buffer so it can't block the backlog).
+                        rlog.error("Dead-lettering un-writable sample "
+                                   "tag_id=%s time=%s st=%s: %s",
+                                   s.tag_id, s.time.isoformat(), s.st, row_err)
+                        await asyncio.to_thread(buffer.delete, [s])
+                        dead += 1
+                rlog.info("Isolated batch: wrote %d, dead-lettered %d; %d remaining",
+                          written, dead, await asyncio.to_thread(buffer.count))
         except Exception:
             rlog.exception("Replay tick failed")
     rlog.info("Stopped.")
@@ -394,8 +436,40 @@ class DeviceWorker:
             device.get("reconnect_initial_ms", 1000) / 1000.0
         )
 
+        # Phase 9 — connection redundancy. Ordered endpoint list: primary
+        # (host:port) first, then the redundant backup if the device is in
+        # 'redundant' mode and a backup host+port are configured. Simplex
+        # devices have a single endpoint and behave exactly as before. The
+        # connect path always tries from the top, so a recovered primary is
+        # preferred again — i.e. automatic failback on the next reconnect.
+        #
+        # NOTE: this worker's config load also includes Computed/OPC devices
+        # (NULL host/port, non-tcp transport). They never reach the connect
+        # path — run() gates them out first — so we build an empty endpoint
+        # list for them rather than coercing NULLs to int.
+        self._endpoints: list[tuple[str, int]] = []
+        if device.get("host") is not None and device.get("port") is not None:
+            self._endpoints.append((str(device["host"]), int(device["port"])))
+        if (
+            str(device.get("connection_mode") or "simplex") == "redundant"
+            and device.get("secondary_host")
+            and device.get("secondary_port")
+        ):
+            self._endpoints.append(
+                (str(device["secondary_host"]), int(device["secondary_port"]))
+            )
+        # Index into _endpoints of the currently-live connection — used only
+        # to log failover/failback transitions once (not every cycle).
+        self._active_ep_idx: int = 0
+
         # Phase 5b state — consecutive failures for status reporting.
         self._consecutive_failures = 0
+
+        # Phase 2c — device fault policy. Last good (value, text, monotonic ts)
+        # per tag, and the last applied fault state per tag for edge-triggered
+        # audit logging (so we log a transition once, not every cycle).
+        self._last_good: dict[int, tuple[float | None, str | None, float]] = {}
+        self._fault_state: dict[int, str] = {}
 
         # Phase 8.5 — response time tracking.
         # Each block-cycle pushes its latency into _cycle_latencies; once a
@@ -518,6 +592,75 @@ class DeviceWorker:
         while not self._stop and time.monotonic() < end:
             await asyncio.sleep(min(0.5, end - time.monotonic()))
 
+    # ---------- device fault policy (Phase 2c) ------------------------------
+    def _apply_fault_policy(self, samples: list) -> list:
+        """Apply the owning device's read-failure policy to a poll's samples.
+
+        Good reads (ST_READ_OK / ST_RANGE_WARN) are recorded as last-good and
+        passed through untouched. On a failed read the device's `fault_mode`
+        decides the emitted value + quality:
+
+          missing    -> untouched (default; never fabricates data)
+          hold_last  -> reuse last good value, flagged Held (ST_HOLD_LAST,
+                        st_reason='HOLD_LAST'); decays to the real failure once
+                        max_hold_sec is exceeded when hold_mode='max_age'
+          substitute -> emit substitute_value, flagged Substituted
+                        (ST_SUBSTITUTED, st_reason='SUBSTITUTED')
+
+        Held/Substituted carry a non-good st so the report colours them and
+        quality-aware totals can exclude them. Returns the (mutated) samples.
+        """
+        now = time.monotonic()
+        # Record last-good every cycle regardless of mode, so switching a device
+        # to hold_last later (hot-reload) has history to hold without a restart.
+        for s in samples:
+            if s.st >= ST_READ_OK or s.st == ST_RANGE_WARN:
+                self._last_good[s.tag_id] = (s.value_double, s.value_text, now)
+                if self._fault_state.get(s.tag_id) not in (None, "ok"):
+                    self._fault_state[s.tag_id] = "ok"
+
+        mode = (self.device.get("fault_mode") or "missing")
+        if mode == "missing":
+            return samples
+
+        sub_val = self.device.get("substitute_value")
+        hold_mode = (self.device.get("hold_mode") or "indefinite")
+        max_hold = self.device.get("max_hold_sec")
+        for s in samples:
+            if s.st >= ST_READ_OK or s.st == ST_RANGE_WARN:
+                continue  # good read — leave it
+            if mode == "substitute":
+                s.value_double = 0.0 if sub_val is None else float(sub_val)
+                s.value_text = None
+                s.st = ST_SUBSTITUTED
+                s.st_reason = "SUBSTITUTED"
+                self._note_fault(s.tag_id, "substituted")
+            elif mode == "hold_last":
+                lg = self._last_good.get(s.tag_id)
+                if lg is None:
+                    continue  # nothing good to hold yet -> stays missing/bad
+                lg_val, lg_txt, lg_ts = lg
+                if hold_mode == "max_age" and max_hold and (now - lg_ts) > max_hold:
+                    self._note_fault(s.tag_id, "expired")  # let the failure stand
+                    continue
+                s.value_double = lg_val
+                s.value_text = lg_txt
+                s.st = ST_HOLD_LAST
+                s.st_reason = "HOLD_LAST"
+                self._note_fault(s.tag_id, "held")
+        return samples
+
+    def _note_fault(self, tag_id: int, state: str) -> None:
+        """Edge-triggered logging: announce a tag entering held/substituted
+        once per transition rather than on every failed cycle."""
+        prev = self._fault_state.get(tag_id)
+        self._fault_state[tag_id] = state
+        if prev != state and state in ("held", "substituted"):
+            log.warning(
+                "fault-policy: tag %s on device '%s' -> %s",
+                tag_id, self.device.get("name"), state.upper(),
+            )
+
     # ---------- per-block schedule loop -------------------------------------
     async def _block_loop(self, block: dict):
         """One async loop per block, ticking at the block's scan interval.
@@ -537,6 +680,7 @@ class DeviceWorker:
             try:
                 samples = await self._poll_block_with_retry(block)
                 if samples:
+                    samples = self._apply_fault_policy(samples)
                     # Phase 22 — logging policy: history-log only the samples
                     # that pass the per-tag policy; the rest still update the
                     # live value via write_latest_only so dashboards/alarms
@@ -795,7 +939,7 @@ class DeviceWorker:
         fc = block["function_code"]
         start = block["start_address"]
         count = block["count"]
-        unit_id = self.device["unit_id"]
+        unit_id = self._active_unit_id()
         now = datetime.now(timezone.utc)
 
         # Phase 9.1.1 — Enron blocks go through a separate persistent socket
@@ -958,32 +1102,52 @@ class DeviceWorker:
                 return False
 
             timeout_sec = self.device["request_timeout_ms"] / 1000.0
-            try:
-                self.log.info(
-                    "Connecting to %s:%d ...",
-                    self.device["host"], self.device["port"],
-                )
-                self.client = AsyncModbusTcpClient(
-                    host=self.device["host"],
-                    port=self.device["port"],
-                    timeout=timeout_sec,
-                )
-                await self.client.connect()
-                if self.client.connected:
-                    self.log.info("Connected.")
-                    # Reset backoff
-                    self._current_backoff_sec = (
-                        self.device["reconnect_initial_ms"] / 1000.0
-                    )
-                    self._next_connect_attempt_mono = 0.0
-                    self._consecutive_failures = 0
-                    return True
-                self.client = None
-            except Exception as e:
-                self.log.warning("Connect failed: %s", e)
-                self.client = None
 
-            # Connect failed — schedule next attempt with exponential backoff.
+            # Phase 9 — try endpoints in priority order (primary, then the
+            # redundant backup). The first that connects wins; we only enter
+            # backoff once EVERY endpoint has failed this attempt. For simplex
+            # devices the list has a single entry, so this behaves exactly as
+            # the original single-endpoint connect.
+            redundant = len(self._endpoints) > 1
+            for idx, (host, port) in enumerate(self._endpoints):
+                label = "primary" if idx == 0 else "redundant"
+                try:
+                    if redundant:
+                        self.log.info("Connecting to %s:%d (%s) ...", host, port, label)
+                    else:
+                        self.log.info("Connecting to %s:%d ...", host, port)
+                    client = AsyncModbusTcpClient(
+                        host=host, port=port, timeout=timeout_sec,
+                    )
+                    await client.connect()
+                    if client.connected:
+                        self.client = client
+                        if redundant and idx != self._active_ep_idx:
+                            self.log.warning(
+                                "Failover: now connected via %s endpoint %s:%d",
+                                label, host, port,
+                            )
+                        self._active_ep_idx = idx
+                        self.log.info("Connected.")
+                        # Reset backoff
+                        self._current_backoff_sec = (
+                            self.device["reconnect_initial_ms"] / 1000.0
+                        )
+                        self._next_connect_attempt_mono = 0.0
+                        self._consecutive_failures = 0
+                        return True
+                    # connected flag false — close this client, try the next.
+                    try:
+                        client.close()
+                    except Exception:
+                        pass
+                except Exception as e:
+                    self.log.warning(
+                        "Connect to %s:%d (%s) failed: %s", host, port, label, e,
+                    )
+
+            # Every endpoint failed — schedule next attempt with backoff.
+            self.client = None
             self._consecutive_failures += 1
             self._next_connect_attempt_mono = (
                 time.monotonic() + self._current_backoff_sec
@@ -1007,6 +1171,20 @@ class DeviceWorker:
                 except Exception:
                     pass
             self.client = None
+
+    def _active_unit_id(self) -> int:
+        """Unit id for the currently-active endpoint.
+
+        On the secondary endpoint, honour secondary_unit_id when configured;
+        otherwise fall back to the device's primary unit_id. Simplex devices
+        (and the primary endpoint of a redundant device) always use unit_id.
+        """
+        if (
+            self._active_ep_idx == 1
+            and self.device.get("secondary_unit_id") is not None
+        ):
+            return int(self.device["secondary_unit_id"])
+        return int(self.device["unit_id"])
 
     # ---------- response-time tracking + status flush -----------------------
     def _record_latency(self, ms: float) -> None:
@@ -1529,6 +1707,8 @@ def _config_fingerprint(config: list[dict]) -> str:
             d["request_timeout_ms"], d["retry_count"],
             d["reconnect_initial_ms"], d["reconnect_max_ms"],
             d.get("channel_transport"),
+            d.get("connection_mode"), d.get("secondary_host"), d.get("secondary_port"),
+            d.get("secondary_unit_id"),
         )
         blocks_part = tuple(
             (b["id"], b["function_code"], b["start_address"], b["count"],

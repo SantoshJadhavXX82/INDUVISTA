@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.api._helpers import handle_integrity_error, sql_col
 from app.api._validation import check_tag_fits_block, find_tag_overlaps
+from app.auth import get_active_project_id
 from app.db import get_session
 from app.modbus.datatypes import canonical_register_count
 
@@ -365,6 +366,7 @@ def _validate_addressing(
 @router.get("/tags", response_model=list[TagResponse])
 def list_tags(
     db: Annotated[Session, Depends(get_session)],
+    project_id: Annotated[int, Depends(get_active_project_id)],
     device_id: Annotated[int | None, Query()] = None,
     register_block_id: Annotated[int | None, Query()] = None,
     name: Annotated[str | None, Query(description="Partial match, case-insensitive")] = None,
@@ -372,8 +374,9 @@ def list_tags(
 ):
     # Stage 6 (Phase OPC-web.2.2.b): pre-seed soft-delete filter into
     # the `where` list. Admin paths bypass this; LIST always filters.
-    where: list[str] = ["t.deleted_at IS NULL"]
-    params: dict = {}
+    # Multi-Project: scope to the caller's active project.
+    where: list[str] = ["t.deleted_at IS NULL", "t.project_id = :pid"]
+    params: dict = {"pid": project_id}
     if device_id is not None:
         where.append("t.device_id = :device_id")
         params["device_id"] = device_id
@@ -402,8 +405,10 @@ def list_tags(
 def list_device_tags(
     device_id: int,
     db: Annotated[Session, Depends(get_session)],
+    project_id: Annotated[int, Depends(get_active_project_id)],
 ):
-    return list_tags(db, device_id=device_id, register_block_id=None, name=None)
+    return list_tags(db, project_id=project_id, device_id=device_id,
+                     register_block_id=None, name=None)
 
 
 @router.get("/tags/{tag_id}", response_model=TagResponse)

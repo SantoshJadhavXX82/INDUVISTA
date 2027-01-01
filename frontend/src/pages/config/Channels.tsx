@@ -7,7 +7,8 @@
  */
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Plus, Trash2, AlertCircle } from "lucide-react";
+import { Plus, Trash2, AlertCircle, Calculator, Network, Cpu, Copy } from "lucide-react";
+import { toast } from "@/lib/toast";
 import { api, ApiError } from "@/lib/api";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -15,6 +16,7 @@ import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Drawer } from "@/components/ui/drawer";
+import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { HelpTip } from "@/components/ui/help-tip";
 import { help } from "@/lib/help-text";
 import {
@@ -41,6 +43,7 @@ type ProtocolConnector = { id: number; code: string };
 export default function Channels() {
   const queryClient = useQueryClient();
   const [editing, setEditing] = useState<Channel | "new" | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<Channel | null>(null);
 
   const channels = useQuery({
     queryKey: ["channels"],
@@ -51,6 +54,27 @@ export default function Channels() {
     queryKey: ["protocol-connectors"],
     queryFn: () => api.get<ProtocolConnector[]>("/protocol-connectors"),
     staleTime: 60_000,
+  });
+
+  const duplicate = useMutation({
+    mutationFn: (id: number) => api.post(`/channels/${id}/duplicate`, {}),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["channels"] });
+      toast.success("Network duplicated");
+    },
+    onError: (e: Error) =>
+      toast.error((e as { detail?: string }).detail ?? e.message),
+  });
+
+  const del = useMutation({
+    mutationFn: (id: number) => api.delete(`/channels/${id}`),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["channels"] });
+      toast.success("Network deleted");
+      setPendingDelete(null);
+    },
+    onError: (e: Error) =>
+      toast.error((e as { detail?: string }).detail ?? e.message),
   });
 
   return (
@@ -75,6 +99,7 @@ export default function Channels() {
                 <TableHead>Transport</TableHead>
                 <TableHead>Description</TableHead>
                 <TableHead>Status</TableHead>
+                <TableHead className="w-10"></TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -84,7 +109,29 @@ export default function Channels() {
                   onClick={() => setEditing(c)}
                   className="cursor-pointer"
                 >
-                  <TableCell className="font-medium">{c.name}</TableCell>
+                  <TableCell className="font-medium">
+                    <div className="flex items-center gap-1.5">
+                      {c.protocol_connector === "internal" && (
+                        <Calculator
+                          className="h-3.5 w-3.5 shrink-0 text-amber-500"
+                          aria-label="Computed (internal) network"
+                        />
+                      )}
+                      {c.protocol_connector === "opc_ua" && (
+                        <Network
+                          className="h-3.5 w-3.5 shrink-0 text-violet-500"
+                          aria-label="OPC UA network"
+                        />
+                      )}
+                      {c.protocol_connector === "modbus" && (
+                        <Cpu
+                          className="h-3.5 w-3.5 shrink-0 text-blue-500"
+                          aria-label="Modbus network"
+                        />
+                      )}
+                      {c.name}
+                    </div>
+                  </TableCell>
                   <TableCell className="text-xs">{c.protocol_connector}</TableCell>
                   <TableCell className="text-xs">{c.transport}</TableCell>
                   <TableCell className="text-xs text-muted-foreground">
@@ -94,6 +141,30 @@ export default function Channels() {
                     <Badge variant={c.enabled ? "success" : "secondary"} className="text-xs">
                       {c.enabled ? "enabled" : "disabled"}
                     </Badge>
+                  </TableCell>
+                  <TableCell onClick={(e) => e.stopPropagation()} className="w-16">
+                    <div className="flex items-center gap-0.5">
+                      <button
+                        type="button"
+                        onClick={() => duplicate.mutate(c.id)}
+                        disabled={duplicate.isPending}
+                        title="Duplicate this network"
+                        className="h-7 w-7 inline-flex items-center justify-center rounded
+                                   hover:bg-secondary text-muted-foreground hover:text-foreground
+                                   disabled:opacity-40"
+                      >
+                        <Copy className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPendingDelete(c)}
+                        title="Delete this network"
+                        className="h-7 w-7 inline-flex items-center justify-center rounded
+                                   hover:bg-destructive/10 text-muted-foreground hover:text-destructive"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
                   </TableCell>
                 </TableRow>
               ))}
@@ -105,7 +176,7 @@ export default function Channels() {
       <Drawer
         open={editing !== null}
         onClose={() => setEditing(null)}
-        title={editing === "new" ? "New network" : `Network: ${editing && editing !== "new" ? editing.name : ""}`}
+        title={editing === "new" ? "New network" : `Network: ${editing ? editing.name : ""}`}
       >
         {editing !== null && (
           <ChannelForm
@@ -118,6 +189,22 @@ export default function Channels() {
           />
         )}
       </Drawer>
+      <ConfirmDialog
+        open={pendingDelete !== null}
+        title="Delete network?"
+        description={
+          <>
+            This permanently deletes the network{" "}
+            <b>{pendingDelete?.name}</b>. A network that still has devices
+            attached cannot be deleted.
+          </>
+        }
+        confirmLabel="Delete network"
+        severity="destructive"
+        busy={del.isPending}
+        onConfirm={() => pendingDelete && del.mutate(pendingDelete.id)}
+        onCancel={() => setPendingDelete(null)}
+      />
     </div>
   );
 }

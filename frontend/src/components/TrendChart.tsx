@@ -449,14 +449,6 @@ const TrendChart = forwardRef<TrendChartHandle, TrendChartProps>(
             },
           ];
 
-          console.log("[TrendChart] mounting uPlot", {
-            width, height,
-            seriesCount: opts.series?.length ?? 0,
-            scaleCount: Object.keys(opts.scales ?? {}).length,
-            axisCount: opts.axes?.length ?? 0,
-            xLen: data[0]?.length ?? 0,
-            restoringHidden: hiddenLabelsRef.current.size,
-          });
           plotRef.current = new uPlot(opts, data, container);
 
           // After mount, restore the hidden state from our ref so the
@@ -648,16 +640,6 @@ function buildChart(
         : xs.map(() => null);
       const uncertainCount = uncertainData.filter((v) => v != null).length;
 
-      console.log(`[TrendChart] quality markers for ${s.tag_name}:`, {
-        aggregation: history.aggregation,
-        totalPoints: s.points.length,
-        badCount,
-        uncertainCount,
-        qualityFilter,
-        note: isRaw
-          ? "raw mode: 1 marker = 1 bad reading"
-          : "aggregated mode: 1 marker = bucket containing ≥1 bad reading",
-      });
 
       if (badCount > 0) {
         markerSeries.push({
@@ -1115,41 +1097,6 @@ function passesQualityFilter(
  *   callers (e.g. live legend hooks) but new code should use
  *   `formatXAxisTime` and `formatXAxisDate` separately.
  */
-function formatXAxisTick(
-  ts: number,
-  is24h: boolean,
-  incrSec: number,
-  isDayBoundary: boolean = false,
-): string {
-  const d = new Date(ts * 1000);
-  const pad = (n: number) => String(n).padStart(2, "0");
-  const showSeconds = incrSec < 60;
-  // Show date inline when this tick is the first tick of a new calendar
-  // day, OR when ticks are spaced more than a day apart (multi-day view
-  // where every tick is a different day so we want dates on every one).
-  const showDate = isDayBoundary || incrSec >= 86_400;
-
-  let timeStr: string;
-  if (is24h) {
-    timeStr = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
-    if (showSeconds) timeStr += `:${pad(d.getSeconds())}`;
-  } else {
-    const h24 = d.getHours();
-    const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
-    const period = h24 >= 12 ? "PM" : "AM";
-    timeStr = `${h12}:${pad(d.getMinutes())}`;
-    if (showSeconds) timeStr += `:${pad(d.getSeconds())}`;
-    timeStr += ` ${period}`;
-  }
-
-  if (showDate) {
-    // Format "23 May" rather than "05/23" — easier to scan and unambiguous
-    // across regional date formats.
-    const monthName = d.toLocaleString("en-US", { month: "short" });
-    return `${d.getDate()} ${monthName} ${timeStr}`;
-  }
-  return timeStr;
-}
 
 /**
  * Time-only X-axis tick formatter (Phase 23.7).

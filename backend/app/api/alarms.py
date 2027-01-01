@@ -51,6 +51,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.auth import get_active_project_id
 from app.db import get_session
 from app.config import settings
 from app.utils.audit import audit, AuditEvent
@@ -314,10 +315,12 @@ def create_rule(
 @router.get("/rules", response_model=list[AlarmRuleResponse])
 def list_rules(
     db: Annotated[Session, Depends(get_session)],
+    project_id: Annotated[int, Depends(get_active_project_id)],
     tag_id:   int | None = Query(None),
     severity: Severity | None = Query(None),
     enabled:  bool | None = Query(None),
 ):
+    # Multi-Project: an alarm rule belongs to its target tag's project.
     sql = """
         SELECT r.id, r.tag_id, t.name AS tag_name, r.rule_type, r.severity,
                r.threshold, r.deadband, r.on_delay_sec, r.off_delay_sec,
@@ -325,9 +328,9 @@ def list_rules(
                r.created_at, r.updated_at
         FROM alarm_rules r
         LEFT JOIN tags t ON t.id = r.tag_id
-        WHERE 1=1
+        WHERE t.project_id = :pid
     """
-    params: dict = {}
+    params: dict = {"pid": project_id}
     if tag_id is not None:
         sql += " AND r.tag_id = :tag_id"
         params["tag_id"] = tag_id

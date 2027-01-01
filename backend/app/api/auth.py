@@ -21,6 +21,7 @@ from app.auth import (
     get_current_user,
     hash_password,
     issue_token,
+    resolve_active_project_id,
     verify_password,
 )
 from app.auth.providers import authenticate
@@ -48,6 +49,7 @@ class MeResponse(BaseModel):
     username: str
     role: str
     can_audit: bool = False
+    active_project_id: int | None = None
 
 
 class ChangePasswordRequest(BaseModel):
@@ -100,9 +102,13 @@ def login(
 
 
 @router.get("/me", response_model=MeResponse)
-def me(user: Annotated[CurrentUser, Depends(get_current_user)]):
+def me(
+    user: Annotated[CurrentUser, Depends(get_current_user)],
+    db: Annotated[Session, Depends(get_session)],
+):
+    active_project_id = resolve_active_project_id(db, user)
     return MeResponse(id=user.id, username=user.username, role=user.role,
-                      can_audit=user.can_audit)
+                      can_audit=user.can_audit, active_project_id=active_project_id)
 
 
 @router.post("/change-password", status_code=status.HTTP_204_NO_CONTENT)

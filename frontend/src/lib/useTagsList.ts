@@ -17,11 +17,14 @@ export interface TagListItem {
   name: string;
   data_type: string;
   device_id: number;
+  /** Provided by /api/tags; used to group pickers by device. */
+  device_name?: string;
 }
 
 
 async function fetchTags(): Promise<TagListItem[]> {
-  const res = await fetch("/api/tags");
+  const _t = localStorage.getItem("induvista:token");
+  const res = await fetch("/api/tags", _t ? { headers: { Authorization: `Bearer ${_t}` } } : undefined);
   if (!res.ok) {
     throw new Error(`Failed to fetch tags: HTTP ${res.status}`);
   }

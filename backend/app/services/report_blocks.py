@@ -33,6 +33,7 @@ from __future__ import annotations
 import html
 import re
 from typing import Any
+from app.services.report_charts import render_chart, render_stats  # TC-3 chart rendering
 
 # simpleeval is the sandboxed evaluator (added to requirements with the render deps)
 try:
@@ -169,6 +170,45 @@ def compute_tag_table(columns: list[dict], rows_data: list[dict]) -> dict[str, A
     return {"rows": rows, "aggregates": {f"{k[0]}:{k[1]}": v for k, v in aggregates.items()}}
 
 
+def collect_block_tag_ids(blocks) -> list[int]:
+    """Return every tag id referenced anywhere in a template's blocks.
+
+    Walks the block tree and picks up tag ids wherever they live: stream-table
+    `cells`, KPI `items[].tag_id`, tag_table / chart `tag_id`/`tag`, and nested
+    `columns` panels. Order-preserving and de-duplicated. Used to auto-bind
+    referenced tags into the report's Data tab (report_tags) so the renderer's
+    context includes them. Tag *names* (string refs in text blocks) are ignored
+    here — only integer ids, which is what bindings key on. Booleans (e.g.
+    quality.enabled) are explicitly excluded since bool is an int subclass.
+    """
+    out: list[int] = []
+    seen: set[int] = set()
+
+    def add(v):
+        if isinstance(v, int) and not isinstance(v, bool) and v not in seen:
+            seen.add(v)
+            out.append(v)
+
+    def walk(node):
+        if isinstance(node, dict):
+            add(node.get("tag_id"))
+            add(node.get("tag"))
+            cells = node.get("cells")
+            if isinstance(cells, list):
+                for c in cells:
+                    add(c)
+            for k, v in node.items():
+                if k in ("tag_id", "tag", "cells"):
+                    continue
+                walk(v)
+        elif isinstance(node, list):
+            for x in node:
+                walk(x)
+
+    walk(blocks or [])
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Block -> Jinja2 HTML compiler
 # ---------------------------------------------------------------------------
@@ -187,7 +227,7 @@ def _fmt_expr(value_expr: str, fmt: str | None) -> str:
     return f"{{{{ {value_expr} }}}}"
 
 
-def _compile_block(b: dict, idx: int) -> str:
+def _compile_block(b: dict, idx: int, q: bool = False, l: bool = False) -> str:
     t = b.get("type")
     bid = b.get("id", f"b{idx}")
 
@@ -248,10 +288,16 @@ def _compile_block(b: dict, idx: int) -> str:
             label = _esc(it.get("label", ""))
             unit = _esc(it.get("unit", ""))
             dec = it.get("decimals")
+            sid = it.get("status_tag_id")
             if dec is None or dec == "":
-                val = f'{{{{ tag({tid}).display }}}}'
+                inner = "tag(%d).display" % tid
             else:
-                val = f'{{{{ tag({tid}).value | fmt({int(dec)}) }}}}'
+                inner = "(tag(%d).value | fmt(%d))" % (tid, int(dec))
+            if sid:
+                decarg = int(dec) if dec not in (None, "") else None
+                val = "{{ vs(%d, %d, %r) }}" % (tid, int(sid), decarg)
+            else:
+                val = "{{ %s }}" % (("vwrap(tag(%d), %s, %s, %s)" % (tid, inner, l, q)) if (q or l) else inner)
             unit_html = f'<span class="kpi-unit">{unit}</span>' if unit else ""
             cells.append(
                 f'<div class="rpt-kpi"><div class="kpi-val">{val}{unit_html}</div>'
@@ -263,12 +309,16 @@ def _compile_block(b: dict, idx: int) -> str:
         # The SVG is rendered at context-build time into context["charts"][bid].
         return f'<div class="rpt-chart">{{{{ charts["{bid}"] | safe }}}}</div>'
 
+    if t == "stats":
+        # Stats table precomputed into context["stats"][bid] (render_stats).
+        return f'{{{{ stats["{bid}"] | safe }}}}'
+
     if t == "columns":
         n = int(b.get("count", 2))
         panels = b.get("panels", [])
         inner = []
         for panel in panels:
-            sub = "\n".join(_compile_block(pb, j) for j, pb in enumerate(panel))
+            sub = "\n".join(_compile_block(pb, j, q, l) for j, pb in enumerate(panel))
             inner.append(f'<div class="rpt-col">{sub}</div>')
         return f'<div class="rpt-cols" style="grid-template-columns:repeat({n},1fr)">{"".join(inner)}</div>'
 
@@ -299,17 +349,26 @@ def _compile_block(b: dict, idx: int) -> str:
             for r in s.get("rows", []):
                 dec = r.get("decimals")
                 cells = r.get("cells", []) or []
+                scells = r.get("status_cells", []) or []
                 tds = []
                 for i in range(ncol):
                     cid = cells[i] if i < len(cells) else None
+                    scid = scells[i] if i < len(scells) else None
                     numcls = "num cband" if (band_cols and i % 2 == 1) else "num"
                     if cid in (None, ""):
                         tds.append('<td class="%s">&mdash;</td>' % numcls)
+                    elif scid not in (None, ""):
+                        decarg = int(dec) if dec not in (None, "") else None
+                        tds.append('<td class="%s">{{ vs(%d, %d, %r) }}</td>'
+                                   % (numcls, int(cid), int(scid), decarg))
                     elif dec is None or dec == "":
-                        tds.append('<td class="%s">{{ tag(%d).display }}</td>' % (numcls, int(cid)))
+                        inner = "tag(%d).display" % int(cid)
+                        expr = ("vwrap(tag(%d), %s, %s, %s)" % (int(cid), inner, l, q)) if (q or l) else inner
+                        tds.append('<td class="%s">{{ %s }}</td>' % (numcls, expr))
                     else:
-                        tds.append('<td class="%s">{{ tag(%d).value | fmt(%d) }}</td>'
-                                   % (numcls, int(cid), int(dec)))
+                        inner = "(tag(%d).value | fmt(%d))" % (int(cid), int(dec))
+                        expr = ("vwrap(tag(%d), %s, %s, %s)" % (int(cid), inner, l, q)) if (q or l) else inner
+                        tds.append('<td class="%s">{{ %s }}</td>' % (numcls, expr))
                 rowcls = ' class="rpt-band"' if (band_rows and dr % 2 == 1) else ""
                 out.append('<tr%s><td>%s</td><td class="rpt-unit">%s</td>%s</tr>'
                            % (rowcls, _esc(r.get("label", "")), _esc(r.get("unit", "")), "".join(tds)))
@@ -355,11 +414,27 @@ _BASE_CSS = """
   .rpt-cols{display:grid;gap:12px;margin:8px 0}
   .rpt-col{border:1px solid #e2e6ea;border-radius:6px;padding:10px}
   .rpt-chart{margin:10px 0;max-width:100%}  .rpt-chart svg{max-width:100%;height:auto}
+  .rpt-stats{font-size:11px}
+  .rpt-stats-title{font-weight:600;margin-bottom:4px}
+  .rpt-stats-tbl{width:100%;border-collapse:collapse}
+  .rpt-stats-tbl th{text-align:left;border-bottom:1px solid #e3e8ef;padding:3px 6px;color:#64748b;font-weight:600}
+  .rpt-stats-tbl td{border-bottom:1px solid #eef2f7;padding:3px 6px}
+  .rpt-stats-tbl .rpt-stats-val{text-align:right;font-variant-numeric:tabular-nums}
   .rpt-stream{width:100%;border-collapse:collapse;font-size:12px;margin:6px 0}
   .rpt-stream td{padding:2px 6px;vertical-align:top}
   .rpt-stream .rpt-stream-head td{text-decoration:underline;text-align:right}
   .rpt-stream .rpt-stream-sect{text-decoration:underline;padding-top:10px}
   .rpt-stream .rpt-unit{color:#555}
+  /* Fmt Phase 2 — quality markers (color + text marker, never color alone) */
+  .rpt-q-bad{color:#DC2626;font-weight:700}
+  .rpt-q-uncertain{color:#D97706;font-weight:700}
+  .rpt-q-stale{color:#6B7280;font-weight:600}
+  .rpt-q-missing{color:#9CA3AF;font-weight:600}
+  .rpt-q-held{color:#0891B2;font-weight:600}
+  .rpt-q-substituted{color:#7C3AED;font-weight:700}
+  .rpt-qm{font-size:.85em;font-weight:700;margin-left:1px;font-variant-numeric:normal}
+  /* RS-Lineage — values carry a provenance tooltip (hover); subtle dotted hint */
+  .rpt-prov{cursor:help;border-bottom:1px dotted rgba(100,116,139,.45)}
   .rpt-stream .num{text-align:right;font-variant-numeric:tabular-nums}
 </style>
 """
@@ -614,15 +689,62 @@ def _merge_style(default_style: dict | None, block: dict | None) -> dict | None:
         return {k: v for k, v in (d or {}).items() if v not in (None, "")}
 
     out: dict = {"type": "report_style"}
-    for k in ("theme", "time", "page"):
+    for k in ("theme", "time", "page", "quality", "lineage"):
         merged = {**(ds.get(k) or {}), **_set(b.get(k))}
         if merged:
             out[k] = merged
     return out
 
 
+# RS-Lineage printed appendix (opt-in). Renders a visible "Data Lineage" table
+# from the resolved context (tags_list), present on both live and period paths.
+# Uses prov_* globals registered in the render envs.
+_LINEAGE_APPENDIX = (
+    "<style>"
+    ".rpt-lineage-appendix{margin-top:16px;page-break-inside:auto}"
+    ".rpt-lin-h{font-size:11px;font-weight:700;margin:8px 0 4px;border-top:1px solid #94a3b8;padding-top:6px}"
+    ".rpt-lin-cap{font-size:8.5px;color:#64748b;margin:0 0 4px}"
+    ".rpt-lin-tbl{width:100%;border-collapse:collapse;font-size:9px}"
+    ".rpt-lin-tbl th,.rpt-lin-tbl td{border:0.5px solid #cbd5e1;padding:2px 5px;text-align:left;vertical-align:top}"
+    ".rpt-lin-tbl thead th{background:#f1f5f9;font-weight:600}"
+    ".rpt-lin-tbl td.num{text-align:right;font-variant-numeric:tabular-nums}"
+    "</style>"
+    "{% if tags_list %}"
+    '<div class="rpt-lineage-appendix">'
+    '<div class="rpt-lin-h">Data Lineage</div>'
+    '<p class="rpt-lin-cap">Provenance of every value used in this report \u2014 '
+    "source tag, current value, quality, capture age, origin and derivation.</p>"
+    '<table class="rpt-lin-tbl"><thead><tr>'
+    "<th>Tag</th><th>Value</th><th>Quality</th><th>Captured</th><th>Origin</th><th>Derivation</th>"
+    "</tr></thead><tbody>"
+    "{% for t in tags_list %}<tr>"
+    "<td>{{ t.name }}{% if t.id %} (#{{ t.id }}){% endif %}</td>"
+    '<td class="num">{{ t.display }}{% if t.unit %} {{ t.unit }}{% endif %}</td>'
+    "<td>{{ prov_quality(t) }}{% if t.quality is not none %} (st {{ t.quality }}){% endif %}</td>"
+    "<td>{{ prov_age(t.age_seconds) }}</td>"
+    "<td>{{ prov_origin(t.source) }}</td>"
+    '<td>{{ t.derivation or "\u2014" }}</td>'
+    "</tr>{% endfor %}"
+    "</tbody></table></div>"
+    "{% endif %}"
+)
+
+
+def _watermark_html(text: str | None) -> str:
+    """A faint, rotated, page-repeating watermark (WeasyPrint position:fixed)."""
+    t = (text or "").strip()
+    if not t:
+        return ""
+    safe = t.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    return ('<style>.iv-watermark{position:fixed;top:50%;left:50%;'
+            'transform:translate(-50%,-50%) rotate(-30deg);z-index:-1;'
+            'font-size:64px;font-weight:800;color:rgba(203,0,0,0.10);'
+            'white-space:nowrap;letter-spacing:6px}</style>'
+            '<div class="iv-watermark">' + safe + '</div>')
+
+
 def compile_blocks(blocks: list[dict], page_size: str = "A4", orientation: str = "portrait",
-                   default_style: dict | None = None) -> str:
+                   default_style: dict | None = None, watermark: str | None = None) -> str:
     """Compile an ordered block list into a Jinja2 HTML template string.
 
     page_header / page_footer / report_style blocks are pulled out of the flow:
@@ -641,8 +763,21 @@ def compile_blocks(blocks: list[dict], page_size: str = "A4", orientation: str =
     # the theme cascade — keeps a single source of truth for page geometry.
     page = _page_style(page_size, orientation, header, footer, (style or {}).get("time"))
     theme = _theme_css(style)
-    body = "\n".join(_compile_block(b, i) for i, b in enumerate(flow))
-    return page + _BASE_CSS + theme + body
+    # Fmt Phase 2 — quality markers. Enabled by default; only NON-good values are
+    # marked, so all-good reports render identically. A report (or the global
+    # default) can disable via report_style.quality.enabled = false.
+    q_cfg = (style or {}).get("quality") or {}
+    q_enabled = q_cfg.get("enabled", True)
+    # RS-Lineage — provenance hover tooltips on every value. Default on; disable
+    # via report_style.lineage.enabled = false.
+    l_cfg = (style or {}).get("lineage") or {}
+    l_enabled = l_cfg.get("enabled", True)
+    body = "\n".join(_compile_block(b, i, q_enabled, l_enabled) for i, b in enumerate(flow))
+    # RS-Lineage printed appendix (opt-in) — a visible "Data Lineage" table so
+    # provenance survives in the PDF, where hover/click do not exist.
+    if l_cfg.get("appendix", False):
+        body += _LINEAGE_APPENDIX
+    return page + _BASE_CSS + theme + _watermark_html(watermark) + body
 
 
 # ---------------------------------------------------------------------------
@@ -660,7 +795,7 @@ _CHART_PLACEHOLDER = ('<div style="color:#8a93a0;font-size:10px;border:1px dashe
                       'padding:10px;text-align:center">[chart rendering pending]</div>')
 
 
-def build_block_context(blocks: list[dict], tags_list: list) -> dict[str, Any]:
+def build_block_context(blocks: list[dict], tags_list: list, db=None, window=None) -> dict[str, Any]:
     """Return {'tables': {...}, 'charts': {...}} for a compiled block list."""
     def _q(t) -> str:
         return "GOOD" if getattr(t, "quality_good", False) else "BAD"
@@ -675,6 +810,7 @@ def build_block_context(blocks: list[dict], tags_list: list) -> dict[str, Any]:
 
     tables: dict[str, Any] = {}
     charts: dict[str, str] = {}
+    stats: dict[str, str] = {}
 
     def walk(bs: list[dict]) -> None:
         for i, b in enumerate(bs or []):
@@ -693,10 +829,12 @@ def build_block_context(blocks: list[dict], tags_list: list) -> dict[str, Any]:
                         safe_rows.append(rr)
                     tables[bid] = {"rows": safe_rows, "aggregates": {}}
             elif t == "chart":
-                charts[bid] = _CHART_PLACEHOLDER
+                charts[bid] = render_chart(b, tags_list, db, window)
+            elif t == "stats":
+                stats[bid] = render_stats(b, db, window)
             elif t == "columns":
                 for panel in b.get("panels", []):
                     walk(panel)
 
     walk(blocks)
-    return {"tables": tables, "charts": charts}
+    return {"tables": tables, "charts": charts, "stats": stats}

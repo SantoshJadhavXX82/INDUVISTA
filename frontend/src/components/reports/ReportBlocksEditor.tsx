@@ -14,14 +14,15 @@
  */
 import { useState } from "react";
 import {
-  Plus, Trash2, ChevronUp, ChevronDown, Copy, ChevronRight,
+  Plus, Trash2, ChevronUp, ChevronDown, Copy, ChevronRight, GripVertical,
   Heading, PanelTop, PanelBottom, Palette, Type, Table, Gauge, Table2,
-  BarChart3, Columns, Minus, SeparatorHorizontal, Code, Square,
+  BarChart3, Columns, Minus, SeparatorHorizontal, Code, Square, Sigma,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Field, Select, type TagLite } from "@/pages/triggers-shared";
 import { StreamTableEditor } from "@/components/reports/StreamTableEditor";
+import { TagTreePicker } from "@/components/reports/TagTreePicker";
 
 export type Block = { id: string; type: string; [k: string]: any };
 type Column = { key: string; label: string; kind: "data" | "formula"; formula?: string; fmt?: string };
@@ -37,7 +38,8 @@ const PALETTE: { type: string; label: string; hint: string }[] = [
   { type: "tag_table", label: "Tag table", hint: "One row per bound tag + calc columns" },
   { type: "stream_table", label: "Stream table", hint: "Compare devices side-by-side (FC A / FC B)" },
   { type: "kpi_row", label: "KPI row", hint: "Big single-value tiles" },
-  { type: "chart", label: "Chart", hint: "Rendering pending (TC-3)" },
+  { type: "stats", label: "Stats", hint: "Live / min / max / avg / std-dev per tag" },
+  { type: "chart", label: "Chart", hint: "Line, bar, pie or area of the report's tags" },
   { type: "spacer", label: "Spacer", hint: "Vertical gap" },
   { type: "page_break", label: "Page break", hint: "Start a new page" },
   { type: "raw", label: "Raw HTML", hint: "Advanced: verbatim HTML/Jinja2" },
@@ -66,10 +68,11 @@ function defaults(type: string): Block {
       { key: "unit", label: "Unit", kind: "data" },
     ] as Column[] };
     case "kpi_row": return { id, type, items: [] };
+    case "stats": return { id, type, title: "", window_minutes: 60, items: [] };
     case "stream_table": return { id, type, title: "", columns: [
       { label: "FC A", device_id: null }, { label: "FC B", device_id: null },
     ], sections: [{ name: "SECTION", rows: [] }] };
-    case "chart": return { id, type, title: "" };
+    case "chart": return { id, type, chart_type: "line", title: "", show_legend: true, show_values: false };
     case "spacer": return { id, type, height_mm: 6 };
     case "page_break": return { id, type };
     case "raw": return { id, type, html: "" };
@@ -85,6 +88,7 @@ const BLOCK_ICON: Record<string, { Icon: any; color: string }> = {
   text: { Icon: Type, color: "#64748B" },
   tag_table: { Icon: Table, color: "#16A34A" },
   kpi_row: { Icon: Gauge, color: "#EA580C" },
+  stats: { Icon: Sigma, color: "#0EA5E9" },
   stream_table: { Icon: Table2, color: "#4F46E5" },
   chart: { Icon: BarChart3, color: "#DB2777" },
   columns: { Icon: Columns, color: "#0D9488" },
@@ -114,6 +118,7 @@ function summarize(b: any): string {
     case "stream_table": return `${(b.columns || []).length} cols · ${(b.sections || []).length} sections`;
     case "tag_table": return `${(b.columns || []).length} columns`;
     case "kpi_row": return `${(b.items || []).length} tiles`;
+    case "stats": return `${(b.items || []).length} stats`;
     case "spacer": return `${b.height_mm ?? ""}mm`;
     default: return b.type;
   }
@@ -126,6 +131,9 @@ export function ReportBlocksEditor({
   const [adding, setAdding] = useState(false);
   const [advanced, setAdvanced] = useState(false);
   const [open, setOpen] = useState<Record<string, boolean>>({});
+  // Drag-to-reorder state: index being dragged, and the current drop target.
+  const [dragIdx, setDragIdx] = useState<number | null>(null);
+  const [overIdx, setOverIdx] = useState<number | null>(null);
   const toggleOpen = (id: string) => setOpen((o) => ({ ...o, [id]: !o[id] }));
   // Page geometry is a per-report property (Settings tab), not part of the
   // theme cascade — the stream-table overflow check uses it directly.
@@ -142,6 +150,14 @@ export function ReportBlocksEditor({
     if (j < 0 || j >= blocks.length) return;
     const next = blocks.slice();
     [next[i], next[j]] = [next[j], next[i]];
+    onChange(next);
+  };
+  // Reorder by drag: pull `from` out and re-insert at `to`.
+  const moveTo = (from: number, to: number) => {
+    if (from === to || from < 0 || to < 0 || from >= blocks.length || to >= blocks.length) return;
+    const next = blocks.slice();
+    const [item] = next.splice(from, 1);
+    next.splice(to, 0, item);
     onChange(next);
   };
 
@@ -188,11 +204,34 @@ export function ReportBlocksEditor({
         const isOpen = !!open[b.id];
         return (
         <div key={b.id} className="rounded-lg overflow-hidden"
-          style={{ border: "0.5px solid var(--separator)", backgroundColor: "var(--bg-elevated)" }}>
+          style={{
+            border: overIdx === i && dragIdx !== null && dragIdx !== i
+              ? "1px solid var(--ios-blue)" : "0.5px solid var(--separator)",
+            backgroundColor: "var(--bg-elevated)",
+            opacity: dragIdx === i ? 0.45 : 1,
+          }}
+          onDragOver={(e) => { if (dragIdx !== null) { e.preventDefault(); if (overIdx !== i) setOverIdx(i); } }}
+          onDrop={(e) => {
+            e.preventDefault();
+            if (dragIdx !== null && dragIdx !== i) moveTo(dragIdx, i);
+            setDragIdx(null); setOverIdx(null);
+          }}>
           {/* block header bar (click to expand/collapse) */}
           <div className="flex items-center gap-2 px-3 py-2 cursor-pointer"
             style={{ borderBottom: isOpen ? "0.5px solid var(--separator)" : "none", backgroundColor: "var(--bg-grouped)" }}
             onClick={() => toggleOpen(b.id)}>
+            <span title="Drag to reorder" draggable
+              onClick={(e) => e.stopPropagation()}
+              onDragStart={(e) => {
+                setDragIdx(i);
+                e.dataTransfer.effectAllowed = "move";
+                try { e.dataTransfer.setData("text/plain", String(i)); } catch { /* some browsers */ }
+              }}
+              onDragEnd={() => { setDragIdx(null); setOverIdx(null); }}
+              className="cursor-grab active:cursor-grabbing -ml-1 px-0.5 shrink-0"
+              style={{ color: "var(--ios-gray-1)", touchAction: "none" }}>
+              <GripVertical className="h-4 w-4" />
+            </span>
             <ChevronRight className="h-3.5 w-3.5 opacity-50 transition-transform"
               style={{ transform: isOpen ? "rotate(90deg)" : "none" }} />
             <BlockIcon type={b.type} />
@@ -339,15 +378,136 @@ function BlockBody({
   if (block.type === "kpi_row") {
     return <KpiItemsEditor items={block.items ?? []} onChange={(items) => onPatch({ items })} allTags={allTags} />;
   }
+  if (block.type === "stats") {
+    return <StatsBlockEditor block={block} onPatch={onPatch} allTags={allTags} />;
+  }
 
   if (block.type === "chart") {
+    const selected: number[] | undefined = block.tag_ids;
+    const ct = block.chart_type ?? "line";
+    const isTimeSeries = ct === "line" || ct === "area";
+    const selectedNames = selected === undefined
+      ? ["All bound tags"]
+      : selected.map((id) => allTags.find((x) => x.id === id)?.name ?? `tag ${id}`);
     return (
       <div className="space-y-2">
+        {/* chart-tc4 */}
+        <Field label="Chart type">
+          <Select value={ct}
+            options={["line", "area", "bar", "hbar", "pie", "doughnut", "exploded", "sunburst"]}
+            labels={["Line (time-series)", "Area (time-series)", "Bar (vertical)", "Bar (horizontal)", "Pie", "Doughnut", "Exploded pie", "Sunburst (by device)"]}
+            onChange={(v) => onPatch({ chart_type: v })} />
+        </Field>
+        <Field label="Tags to plot">
+          <div className="rounded-md p-2" style={{ border: "0.5px solid var(--separator)" }}>
+            <div className="flex items-center gap-3 mb-1.5">
+              <button type="button" className="text-[11px] underline" style={{ color: "var(--ios-blue)" }}
+                onClick={() => onPatch({ tag_ids: allTags.map((x) => x.id) })}>Select all</button>
+              <button type="button" className="text-[11px] underline" style={{ color: "var(--ios-blue)" }}
+                onClick={() => onPatch({ tag_ids: [] })}>Clear all</button>
+              <span className="text-[11px] ml-auto" style={{ color: "var(--ios-gray-1)" }}>
+                {selected === undefined ? `All ${allTags.length}` : `${selected.length} of ${allTags.length}`}
+              </span>
+            </div>
+            <div className="flex flex-col gap-1 max-h-40 overflow-auto">
+              {allTags.length === 0 && (
+                <span className="text-[11px]" style={{ color: "var(--ios-gray-1)" }}>
+                  Bind tags to this report on the Data tab to chart them.
+                </span>
+              )}
+              {allTags.map((t) => {
+                const checked = selected === undefined ? true : selected.includes(t.id);
+                return (
+                  <label key={t.id} className="flex items-center gap-2 text-[12px] cursor-pointer">
+                    <input type="checkbox" checked={checked} onChange={(e) => {
+                      const base: number[] = block.tag_ids ?? allTags.map((x) => x.id);
+                      const next = e.target.checked
+                        ? Array.from(new Set([...base, t.id]))
+                        : base.filter((id) => id !== t.id);
+                      onPatch({ tag_ids: next });
+                    }} />
+                    <span className="truncate">{t.name}</span>
+                  </label>
+                );
+              })}
+            </div>
+            <div className="mt-2 pt-2 flex flex-wrap items-center gap-1"
+              style={{ borderTop: "0.5px solid var(--separator)" }}>
+              <span className="text-[10px] mr-1" style={{ color: "var(--ios-gray-1)" }}>Selected:</span>
+              {selectedNames.length === 0 ? (
+                <span className="text-[10px]" style={{ color: "var(--ios-gray-1)" }}>none</span>
+              ) : (
+                selectedNames.map((nm, i) => (
+                  <span key={i} className="text-[10px] px-1.5 py-0.5 rounded-full"
+                    style={{ background: "var(--ios-blue-soft)", color: "var(--ios-blue)" }}>{nm}</span>
+                ))
+              )}
+            </div>
+          </div>
+        </Field>
         <Field label="Chart title (optional)">
           <Input value={block.title ?? ""} onChange={(e) => onPatch({ title: e.target.value })} />
         </Field>
+        {isTimeSeries && (
+          <Field label="Time window (minutes)">
+            <Input type="number" value={String(block.window_minutes ?? 60)}
+              onChange={(e) => onPatch({ window_minutes: Number(e.target.value) || 0 })} />
+          </Field>
+        )}
+        {isTimeSeries && (
+          <Field label="Time format">
+            <Select value={block.time_format ?? "system"}
+              options={["system", "utc"]} labels={["System time", "UTC"]}
+              onChange={(v) => onPatch({ time_format: v })} />
+          </Field>
+        )}
+        {isTimeSeries && (
+          <Field label="Dual axis (by unit)">
+            <Select value={block.dual_axis === "single" ? "single" : "auto"}
+              options={["auto", "single"]} labels={["Auto (2nd axis for other units)", "Single axis"]}
+              onChange={(v) => onPatch({ dual_axis: v })} />
+          </Field>
+        )}
+        {isTimeSeries && (
+          <Field label="Quality markers">
+            <Select value={block.show_quality === false ? "hide" : "show"}
+              options={["show", "hide"]} labels={["Show (gap bad, mark uncertain)", "Hide"]}
+              onChange={(v) => onPatch({ show_quality: v === "show" })} />
+          </Field>
+        )}
+        {isTimeSeries && (
+          <Field label="Alarm limit lines (optional)">
+            <div className="grid grid-cols-4 gap-1.5">
+              {(["hh", "h", "l", "ll"] as const).map((k) => (
+                <Input key={k} type="number" placeholder={k.toUpperCase()}
+                  value={block["limit_" + k] ?? ""}
+                  onChange={(e) => onPatch({ ["limit_" + k]: e.target.value === "" ? undefined : Number(e.target.value) })} />
+              ))}
+            </div>
+          </Field>
+        )}
+        <Field label="Legend">
+          <Select value={block.show_legend === false ? "hide" : "show"}
+            options={["show", "hide"]} labels={["Show", "Hide"]}
+            onChange={(v) => onPatch({ show_legend: v === "show" })} />
+        </Field>
+        <Field label="Value labels">
+          <Select value={block.show_values ? "show" : "hide"}
+            options={["hide", "show"]} labels={["Hide", "Show"]}
+            onChange={(v) => onPatch({ show_values: v === "show" })} />
+        </Field>
+        <Field label="Gridlines">
+          <Select value={block.show_grid === false ? "hide" : "show"}
+            options={["show", "hide"]} labels={["Show", "Hide"]}
+            onChange={(v) => onPatch({ show_grid: v === "show" })} />
+        </Field>
+        <Field label="Border">
+          <Select value={block.show_border === false ? "hide" : "show"}
+            options={["show", "hide"]} labels={["Show", "Hide"]}
+            onChange={(v) => onPatch({ show_border: v === "show" })} />
+        </Field>
         <p className="text-[11px]" style={{ color: "var(--ios-gray-1)" }}>
-          Chart rendering is not wired yet — a placeholder appears in the output for now.
+          Line/Area plot each tag's history (report period, else last {block.window_minutes ?? 60} min); a 2nd Y-axis is added automatically when units differ. Bar/Pie/Doughnut/Sunburst use each tag's period value; Sunburst groups by device.
         </p>
       </div>
     );
@@ -449,6 +609,25 @@ export function ReportStyleEditor({ block, onPatch, scope = "report", advanced =
       <ColorField label="Table header background" value={th.table_header_bg} onChange={(v) => setTheme("table_header_bg", v)} />
       <ColorField label="Table header text" value={th.table_header_fg} onChange={(v) => setTheme("table_header_fg", v)} />
       <ColorField label="Alternate row" value={th.alt_row} onChange={(v) => setTheme("alt_row", v)} />
+      <div className="text-[11px] font-semibold pt-1" style={{ color: "var(--ios-gray-1)" }}>DATA QUALITY &amp; LINEAGE</div>
+      <label className="flex items-center gap-2 text-[12px]" style={{ color: "var(--text-primary)" }}>
+        <input type="checkbox"
+          checked={(block.quality?.enabled ?? true) !== false}
+          onChange={(e) => onPatch({ quality: { ...(block.quality ?? {}), enabled: e.target.checked } })} />
+        Show data-quality markers (color + symbol on bad / uncertain / stale / missing)
+      </label>
+      <label className="flex items-center gap-2 text-[12px]" style={{ color: "var(--text-primary)" }}>
+        <input type="checkbox"
+          checked={(block.lineage?.enabled ?? true) !== false}
+          onChange={(e) => onPatch({ lineage: { ...(block.lineage ?? {}), enabled: e.target.checked } })} />
+        Show provenance tooltips (hover a value for source, quality, time, origin)
+      </label>
+      <label className="flex items-center gap-2 text-[12px]" style={{ color: "var(--text-primary)" }}>
+        <input type="checkbox"
+          checked={(block.lineage?.appendix ?? false) === true}
+          onChange={(e) => onPatch({ lineage: { ...(block.lineage ?? {}), appendix: e.target.checked } })} />
+        Append a Data Lineage table (visible in the PDF / print)
+      </label>
       </>)}
       <p className="text-[11px]" style={{ color: "var(--ios-gray-1)" }}>
         {isGlobal
@@ -604,26 +783,114 @@ function ColumnsEditor({ columns, onChange }: { columns: Column[]; onChange: (c:
   );
 }
 
+function StatsBlockEditor({
+  block, onPatch, allTags,
+}: { block: any; onPatch: (p: any) => void; allTags: TagLite[] }) {
+  const items: any[] = block.items ?? [];
+  const [pick, setPick] = useState<number | null>(null);
+  const nameOf = (id: any) => allTags.find((t) => t.id === id)?.name;
+  const setItems = (next: any[]) => onPatch({ items: next });
+  const update = (i: number, patch: any) =>
+    setItems(items.map((it, j) => (j === i ? { ...it, ...patch } : it)));
+  const remove = (i: number) => setItems(items.filter((_, j) => j !== i));
+  const add = () =>
+    setItems([...items, { tag_id: undefined, stat: "live", label: "", decimals: undefined }]);
+
+  return (
+    <div className="space-y-2">
+      <TagTreePicker single open={pick !== null} alreadyBound={new Set()}
+        title="Select tag"
+        onClose={() => setPick(null)}
+        onConfirm={(tags) => { if (pick !== null && tags[0]) update(pick, { tag_id: tags[0].id }); setPick(null); }} />
+      <div className="grid gap-2" style={{ gridTemplateColumns: "minmax(0,1fr) 120px" }}>
+        <Field label="Title (optional)">
+          <Input value={block.title ?? ""} placeholder="Process statistics"
+            onChange={(e) => onPatch({ title: e.target.value })} />
+        </Field>
+        <Field label="Window (minutes)">
+          <Input type="number" value={block.window_minutes != null ? String(block.window_minutes) : ""} placeholder="60"
+            onChange={(e) => onPatch({ window_minutes: e.target.value !== "" ? Number(e.target.value) : undefined })} />
+        </Field>
+      </div>
+      {items.length === 0 && (
+        <div className="text-[11px]" style={{ color: "var(--ios-gray-1)" }}>No tags yet.</div>
+      )}
+      {items.map((it, i) => (
+        <div key={i} className="rounded-md p-2 grid gap-2 items-end"
+          style={{ border: "0.5px solid var(--separator)", gridTemplateColumns: "1.5fr 1.1fr 1.1fr 0.6fr auto" }}>
+          <Field label="Tag">
+            <button type="button" onClick={() => setPick(i)}
+              className="w-full text-left text-[12px] px-2 py-1 rounded-md truncate"
+              style={{ border: "0.5px solid var(--separator)", background: "var(--bg-elevated,#fff)", color: "var(--text-primary)" }}>
+              {nameOf(it.tag_id) ?? "Choose tag\u2026"}
+            </button>
+          </Field>
+          <Field label="Statistic">
+            <Select value={it.stat ?? "live"}
+              options={["live", "min", "max", "average", "std"]}
+              labels={["Live", "Min", "Max", "Average", "Std Dev"]}
+              onChange={(v) => update(i, { stat: v })} />
+          </Field>
+          <Field label="Label">
+            <Input value={it.label ?? ""} placeholder={nameOf(it.tag_id) ?? "auto"}
+              onChange={(e) => update(i, { label: e.target.value })} />
+          </Field>
+          <Field label="Dec">
+            <Input type="number" value={it.decimals != null ? String(it.decimals) : ""} placeholder="auto"
+              onChange={(e) => update(i, { decimals: e.target.value !== "" ? Number(e.target.value) : undefined })} />
+          </Field>
+          <div className="flex items-end pb-1">
+            <IconBtn title="Remove" onClick={() => remove(i)} danger><Trash2 className="h-3.5 w-3.5" /></IconBtn>
+          </div>
+        </div>
+      ))}
+      <Button variant="outline" size="sm" onClick={add} disabled={allTags.length === 0}>
+        <Plus className="h-3.5 w-3.5" /><span className="ml-1">Add tag</span>
+      </Button>
+    </div>
+  );
+}
+
 function KpiItemsEditor({
   items, onChange, allTags,
 }: { items: any[]; onChange: (i: any[]) => void; allTags: TagLite[] }) {
   const update = (i: number, patch: any) => onChange(items.map((it, j) => (j === i ? { ...it, ...patch } : it)));
   const remove = (i: number) => onChange(items.filter((_, j) => j !== i));
   const add = () => onChange([...items, { tag_id: allTags[0]?.id ?? 0, label: "", unit: "", decimals: undefined }]);
-  const tagOptions = allTags.map((t) => String(t.id));
-  const tagLabels = allTags.map((t) => t.name);
+  const [pick, setPick] = useState<{ i: number; field: "tag_id" | "status_tag_id" } | null>(null);
+  const nameOf = (id: any) => allTags.find((t) => t.id === id)?.name;
 
   return (
     <div className="space-y-2">
+      <TagTreePicker single open={pick !== null} alreadyBound={new Set()}
+        title={pick?.field === "status_tag_id" ? "Select status tag" : "Select tag"}
+        onClose={() => setPick(null)}
+        onConfirm={(tags) => { if (pick && tags[0]) update(pick.i, { [pick.field]: tags[0].id }); setPick(null); }} />
       {items.length === 0 && (
         <div className="text-[11px]" style={{ color: "var(--ios-gray-1)" }}>No tiles yet.</div>
       )}
       {items.map((it, i) => (
         <div key={i} className="rounded-md p-2 grid gap-2"
-          style={{ border: "0.5px solid var(--separator)", gridTemplateColumns: "1.3fr 1.3fr 0.9fr 0.6fr auto" }}>
+          style={{ border: "0.5px solid var(--separator)", gridTemplateColumns: "1.2fr 1.2fr 1fr 0.8fr 0.5fr auto" }}>
           <Field label="Tag">
-            <Select value={String(it.tag_id ?? "")} options={tagOptions} labels={tagLabels}
-              onChange={(v) => update(i, { tag_id: Number(v) })} />
+            <button type="button" onClick={() => setPick({ i, field: "tag_id" })}
+              className="w-full text-left text-[12px] px-2 py-1 rounded-md truncate"
+              style={{ border: "0.5px solid var(--separator)", background: "var(--bg-elevated,#fff)", color: "var(--text-primary)" }}>
+              {nameOf(it.tag_id) ?? "Choose tag…"}
+            </button>
+          </Field>
+          <Field label="Status tag">
+            <div className="flex items-center gap-1">
+              <button type="button" onClick={() => setPick({ i, field: "status_tag_id" })}
+                className="flex-1 text-left text-[12px] px-2 py-1 rounded-md truncate"
+                style={{ border: "0.5px solid var(--separator)", background: "var(--bg-elevated,#fff)", color: "var(--text-primary)" }}>
+                {it.status_tag_id != null ? (nameOf(it.status_tag_id) ?? `tag ${it.status_tag_id}`) : "— none —"}
+              </button>
+              {it.status_tag_id != null && (
+                <button type="button" title="Clear" onClick={() => update(i, { status_tag_id: undefined })}
+                  className="text-[13px] px-1" style={{ color: "var(--ios-gray-1)" }}>×</button>
+              )}
+            </div>
           </Field>
           <Field label="Label">
             <Input value={it.label ?? ""} onChange={(e) => update(i, { label: e.target.value })} />

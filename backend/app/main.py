@@ -21,6 +21,7 @@ from app.api import (
     channels,
     devices,
     diagnostics,
+    projects,
     engineering_units,
     frames,
     groups,
@@ -53,6 +54,12 @@ app = FastAPI(
 # inside the middleware's policy table. See app/auth/rbac_middleware.py.
 from app.auth.rbac_middleware import RBACMiddleware
 app.add_middleware(RBACMiddleware)
+
+# License gate — added AFTER RBAC so it runs OUTERMOST: an expired/missing
+# license blocks /api/* before anything else. No-op unless LICENSE_ENFORCE=true.
+from app.licensing import LicenseMiddleware, router as license_router
+app.add_middleware(LicenseMiddleware)
+app.include_router(license_router)
 
 
 @app.get("/")
@@ -106,6 +113,9 @@ def _next_health_cycle() -> int:
     return _HEALTH_CYCLE_COUNT
 
 
+# Multi-Project (Phase MP) — projects CRUD + archive/restore + active switch
+app.include_router(projects.router)
+
 # Phase 3 routers
 app.include_router(channels.router)
 app.include_router(devices.router)
@@ -157,12 +167,18 @@ app.include_router(_alarms_import.router)
 # Phase 14.12 - bulk export for alarm rules (CSV/XLSX download)
 from app.api import alarms_export as _alarms_export, calc_output_tags, calc_current_values, audit_log
 from app.api import calc_schemas
+from app.api import calc_input_status
+from app.api import calc_flow
+from app.api import calc_rename
 from app.api import computed_devices
 from app.api import computed_tags
 from app.api.preview import router as preview_router
 from app.utils.audit import ensure_audit_schema
 app.include_router(_alarms_export.router)
 app.include_router(calc_schemas.router)
+app.include_router(calc_input_status.router)
+app.include_router(calc_flow.router)
+app.include_router(calc_rename.router)
 from app.api import opc_sources as _opc_sources
 app.include_router(_opc_sources.router)
 app.include_router(calc_output_tags.router)
@@ -188,6 +204,18 @@ from app.api import users_admin as _users_admin
 app.include_router(_auth.router)
 app.include_router(_users_admin.router)
 
+# Phase B-ESIG.1 signatures router
+from app.api import signatures as _signatures
+app.include_router(_signatures.router)
+
+# Phase RM.1 - Report Manager (generated-file history + download/preview/archive)
+from app.api import report_manager as _report_manager
+app.include_router(_report_manager.router)
+
+# Phase RM.6 - per-report diagnostics (coverage / timing / tag health)
+from app.api import report_diagnostics as _report_diagnostics
+app.include_router(_report_diagnostics.router)
+
 @app.on_event("startup")
 def _audit_schema_startup() -> None:
     # Phase 16.0g: create audit_log table + hypertable + retention on
@@ -212,3 +240,4 @@ def _auth_bootstrap_startup() -> None:
     # non-fatal (logs and continues on any error).
     from app.auth.bootstrap import bootstrap_admin
     bootstrap_admin()
+

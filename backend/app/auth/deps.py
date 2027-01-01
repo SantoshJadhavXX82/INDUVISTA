@@ -26,9 +26,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from fastapi import Depends, Header, HTTPException, status
+from sqlalchemy import text
+from sqlalchemy.orm import Session
 
 from app.auth.roles import Role, role_at_least
 from app.auth.security import decode_token
+from app.db import get_session
 
 
 @dataclass(frozen=True)
@@ -98,3 +101,47 @@ def require_audit(user: CurrentUser = Depends(get_current_user)) -> CurrentUser:
         status_code=status.HTTP_403_FORBIDDEN,
         detail="Requires audit access (admin role or auditor capability).",
     )
+
+
+def resolve_active_project_id(db: Session, user: CurrentUser,
+                              header_value: int | None = None) -> int:
+    """Resolve the caller's active project id.
+
+    Precedence: explicit X-Project-Id header > the user's persisted
+    active_project_id > the Default Project. A candidate that doesn't exist or
+    is archived falls back to the Default Project, so the app always has a
+    valid active context (Multi-Project Phase MP).
+    """
+    default_id = db.execute(
+        text("SELECT id FROM projects WHERE is_default = true LIMIT 1")
+    ).scalar()
+
+    candidate = header_value
+    if candidate is None:
+        candidate = db.execute(
+            text("SELECT active_project_id FROM users WHERE id = :id"),
+            {"id": user.id},
+        ).scalar()
+
+    if candidate is not None:
+        ok = db.execute(
+            text("SELECT 1 FROM projects WHERE id = :id AND status = 'active'"),
+            {"id": candidate},
+        ).scalar()
+        if ok:
+            return int(candidate)
+
+    return int(default_id)
+
+
+def get_active_project_id(
+    x_project_id: int | None = Header(default=None, alias="X-Project-Id"),
+    user: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_session),
+) -> int:
+    """FastAPI dependency: the active project id for this request.
+
+    Inject into list/read endpoints to filter (`AND project_id = :pid`) and
+    into create endpoints to stamp the new row's project_id.
+    """
+    return resolve_active_project_id(db, user, x_project_id)

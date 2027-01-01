@@ -21,7 +21,9 @@
  */
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Plus, Trash2, AlertCircle, Calculator, Network } from "lucide-react";
+import { Plus, Trash2, AlertCircle, Calculator, Network, Cpu, Copy } from "lucide-react";
+import { ConfirmDialog } from "@/components/ConfirmDialog";
+import { toast } from "@/lib/toast";
 import { api, ApiError } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import { Card, CardContent } from "@/components/ui/card";
@@ -51,6 +53,11 @@ type Device = {
   host: string | null;             // NULL for computed/opc_ua devices
   port: number | null;             // NULL for computed/opc_ua devices
   unit_id: number | null;          // NULL for computed/opc_ua devices
+  // Phase 9 — connection redundancy (Modbus)
+  connection_mode: string;         // 'simplex' | 'redundant'
+  secondary_host: string | null;
+  secondary_port: number | null;
+  secondary_unit_id: number | null;
   duty_role: string;
   redundant_device_id: number | null;
   duty_status_tag_id: number | null;
@@ -63,6 +70,11 @@ type Device = {
   retry_count: number;
   reconnect_initial_ms: number;
   reconnect_max_ms: number;
+  // Phase 2c — device fault policy
+  fault_mode: string;             // 'missing' | 'hold_last' | 'substitute'
+  substitute_value: number | null;
+  hold_mode: string;              // 'indefinite' | 'max_age'
+  max_hold_sec: number | null;
 };
 
 type Channel = {
@@ -94,7 +106,10 @@ function isModbusDevice(
   device: Device | null,
   selectedChannel: Channel | undefined | null,
 ): boolean {
-  if (device) return device.protocol === "modbus";
+  // A device is "Modbus" unless it's a synthetic computed/OPC-UA device.
+  // Real Modbus devices are seeded as 'modbus_tcp' (also 'modbus_rtu'), so an
+  // exact === "modbus" test wrongly hid Host/Port + hardening for all of them.
+  if (device) return device.protocol !== "computed" && device.protocol !== "opc_ua";
   // No device yet (create flow) — defer to the channel.
   if (!selectedChannel) return true;
   return !isComputedChannel(selectedChannel) && !isOpcChannel(selectedChannel);
@@ -104,12 +119,32 @@ function isModbusDevice(
 export default function Devices() {
   const queryClient = useQueryClient();
   const [editing, setEditing] = useState<Device | "new" | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<Device | null>(null);
 
   const devices = useQuery({
     queryKey: ["devices"],
     queryFn: () => api.get<Device[]>("/devices"),
   });
 
+  const duplicate = useMutation({
+    mutationFn: (id: number) => api.post(`/devices/${id}/duplicate`, {}),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["devices"] });
+      toast.success("Device duplicated (created disabled)");
+    },
+    onError: (e: Error) =>
+      toast.error((e as { detail?: string }).detail ?? e.message),
+  });
+  const del = useMutation({
+    mutationFn: (id: number) => api.delete(`/devices/${id}`),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["devices"] });
+      toast.success("Device deleted");
+      setPendingDelete(null);
+    },
+    onError: (e: Error) =>
+      toast.error((e as { detail?: string }).detail ?? e.message),
+  });
   const channels = useQuery({
     queryKey: ["channels"],
     queryFn: () => api.get<Channel[]>("/channels"),
@@ -140,6 +175,7 @@ export default function Devices() {
                 <TableHead className="text-right">Unit ID</TableHead>
                 <TableHead>Duty</TableHead>
                 <TableHead>Status</TableHead>
+                <TableHead className="w-10"></TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -160,14 +196,20 @@ export default function Devices() {
                       <div className="flex items-center gap-1.5">
                         {isComputed && (
                           <Calculator
-                            className="h-3 w-3 text-muted-foreground"
+                            className="h-3.5 w-3.5 shrink-0 text-amber-500"
                             aria-label="Computed device"
                           />
                         )}
                         {isOpc && (
                           <Network
-                            className="h-3 w-3 text-muted-foreground"
+                            className="h-3.5 w-3.5 shrink-0 text-violet-500"
                             aria-label="OPC UA device"
+                          />
+                        )}
+                        {!isComputed && !isOpc && (
+                          <Cpu
+                            className="h-3.5 w-3.5 shrink-0 text-blue-500"
+                            aria-label="Modbus device"
                           />
                         )}
                         {d.name}
@@ -215,6 +257,32 @@ export default function Devices() {
                         {d.enabled ? "enabled" : "disabled"}
                       </Badge>
                     </TableCell>
+                    <TableCell onClick={(e) => e.stopPropagation()} className="w-16">
+                      <div className="flex items-center gap-0.5">
+                        {!isSynthetic && (
+                          <button
+                            type="button"
+                            onClick={() => duplicate.mutate(d.id)}
+                            disabled={duplicate.isPending}
+                            title="Duplicate this device"
+                            className="h-7 w-7 inline-flex items-center justify-center rounded
+                                       hover:bg-secondary text-muted-foreground hover:text-foreground
+                                       disabled:opacity-40"
+                          >
+                            <Copy className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setPendingDelete(d)}
+                          title="Delete this device"
+                          className="h-7 w-7 inline-flex items-center justify-center rounded
+                                     hover:bg-destructive/10 text-muted-foreground hover:text-destructive"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </TableCell>
                   </TableRow>
                 );
               })}
@@ -226,7 +294,7 @@ export default function Devices() {
       <Drawer
         open={editing !== null}
         onClose={() => setEditing(null)}
-        title={editing === "new" ? "New device" : `Device: ${editing && editing !== "new" ? editing.name : ""}`}
+        title={editing === "new" ? "New device" : `Device: ${editing ? editing.name : ""}`}
         size="lg"
       >
         {editing !== null && (
@@ -241,6 +309,24 @@ export default function Devices() {
           />
         )}
       </Drawer>
+      <ConfirmDialog
+        open={pendingDelete !== null}
+        title="Delete device?"
+        description={
+          <>
+            This permanently deletes <b>{pendingDelete?.name}</b> and all of
+            its register blocks and tags. For a computed device, its
+            computed-tag definitions and history are removed too. This cannot
+            be undone.
+          </>
+        }
+        requireTextMatch={pendingDelete?.name}
+        confirmLabel="Delete device"
+        severity="destructive"
+        busy={del.isPending}
+        onConfirm={() => pendingDelete && del.mutate(pendingDelete.id)}
+        onCancel={() => setPendingDelete(null)}
+      />
     </div>
   );
 }
@@ -254,6 +340,10 @@ type FormState = {
   host: string;
   port: string;
   unit_id: string;
+  connection_mode: string;
+  secondary_host: string;
+  secondary_port: string;
+  secondary_unit_id: string;
   duty_role: string;
   partner_device_id: string;
   duty_status_tag_id: string;
@@ -265,6 +355,10 @@ type FormState = {
   retry_count: string;
   reconnect_initial_ms: string;
   reconnect_max_ms: string;
+  fault_mode: string;
+  substitute_value: string;
+  hold_mode: string;
+  max_hold_sec: string;
 };
 
 function DeviceForm({
@@ -302,6 +396,10 @@ function DeviceForm({
     host: device?.host ?? "",
     port: device?.port != null ? String(device.port) : "502",
     unit_id: device?.unit_id != null ? String(device.unit_id) : "1",
+    connection_mode: device?.connection_mode ?? "simplex",
+    secondary_host: device?.secondary_host ?? "",
+    secondary_port: device?.secondary_port != null ? String(device.secondary_port) : "",
+    secondary_unit_id: device?.secondary_unit_id != null ? String(device.secondary_unit_id) : "",
     duty_role: device?.duty_role ?? "none",
     partner_device_id: device?.redundant_device_id ? String(device.redundant_device_id) : "",
     duty_status_tag_id: device?.duty_status_tag_id ? String(device.duty_status_tag_id) : "",
@@ -312,6 +410,10 @@ function DeviceForm({
     retry_count: device ? String(device.retry_count) : "1",
     reconnect_initial_ms: device ? String(device.reconnect_initial_ms) : "1000",
     reconnect_max_ms: device ? String(device.reconnect_max_ms) : "30000",
+    fault_mode: device?.fault_mode ?? "missing",
+    substitute_value: device?.substitute_value != null ? String(device.substitute_value) : "0",
+    hold_mode: device?.hold_mode ?? "indefinite",
+    max_hold_sec: device?.max_hold_sec != null ? String(device.max_hold_sec) : "",
   });
   const [error, setError] = useState<string | null>(null);
   const [deleteConfirm, setDeleteConfirm] = useState("");
@@ -367,6 +469,48 @@ function DeviceForm({
           }
         : {};  // synthetic devices don't use Modbus hardening
 
+      const faultPolicy = (isModbus || isOpc)
+        ? {
+            fault_mode: form.fault_mode,
+            substitute_value:
+              form.fault_mode === "substitute"
+                ? (form.substitute_value === "" ? 0 : parseFloat(form.substitute_value))
+                : null,
+            hold_mode: form.hold_mode,
+            max_hold_sec:
+              form.fault_mode === "hold_last" &&
+              form.hold_mode === "max_age" &&
+              form.max_hold_sec !== ""
+                ? parseInt(form.max_hold_sec, 10)
+                : null,
+          }
+        : {};
+
+      const redundancy = isModbus
+        ? {
+            connection_mode: form.connection_mode,
+            secondary_host:
+              form.connection_mode === "redundant"
+                ? (form.secondary_host || null)
+                : null,
+            secondary_port:
+              form.connection_mode === "redundant" && form.secondary_port !== ""
+                ? parseInt(form.secondary_port, 10)
+                : null,
+            secondary_unit_id:
+              form.connection_mode === "redundant" && form.secondary_unit_id !== ""
+                ? parseInt(form.secondary_unit_id, 10)
+                : null,
+          }
+        : {};
+
+      // Validate redundant connection intent (Modbus only)
+      if (isModbus && form.connection_mode === "redundant") {
+        if (!form.secondary_host || form.secondary_port === "") {
+          throw new Error("backup host and port are required for redundant connection mode");
+        }
+      }
+
       // Validate duty/standby pairing intent (Modbus only)
       if (isModbus) {
         if (form.duty_role !== "none" && !form.partner_device_id) {
@@ -391,6 +535,8 @@ function DeviceForm({
           scan_interval_ms: parseInt(form.scan_interval_ms, 10),
           enabled: form.enabled,
           ...hardening,
+          ...faultPolicy,
+          ...redundancy,
         });
         if (isModbus && form.duty_role !== "none" && form.partner_device_id) {
           return api.post<Device>(`/devices/${created.id}/pair`, {
@@ -425,6 +571,8 @@ function DeviceForm({
             : null,
         } : {}),
         ...hardening,
+        ...faultPolicy,
+        ...redundancy,
       });
 
       if (!pairingChanged) return patched;
@@ -761,6 +909,74 @@ function DeviceForm({
         </div>
       </div>
 
+      {/* Connection redundancy — Modbus only (Phase 9) */}
+      {isModbus && (
+        <div className="space-y-3 rounded-md border bg-secondary/20 p-3">
+          <div className="space-y-1.5">
+            <Label htmlFor="connection_mode">Connection</Label>
+            <select
+              id="connection_mode"
+              value={form.connection_mode}
+              onChange={(e) => setForm({ ...form, connection_mode: e.target.value })}
+              className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm"
+            >
+              <option value="simplex">Simplex (single endpoint)</option>
+              <option value="redundant">Redundant (primary + backup endpoint)</option>
+            </select>
+            <p className="text-[11px] text-muted-foreground leading-relaxed">
+              Redundant uses the backup endpoint below when the primary host:port
+              is unreachable, and fails back to the primary automatically once it
+              recovers.
+            </p>
+          </div>
+
+          {form.connection_mode === "redundant" && (
+            <div className="grid grid-cols-3 gap-3">
+              <div className="space-y-1.5">
+                <Label htmlFor="secondary_host">
+                  Backup host
+                  <span className="normal-case text-muted-foreground"> (required)</span>
+                </Label>
+                <Input
+                  id="secondary_host"
+                  required
+                  value={form.secondary_host}
+                  onChange={(e) => setForm({ ...form, secondary_host: e.target.value })}
+                  placeholder="192.168.1.11 or backup service name"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="secondary_port">
+                  Backup port
+                  <span className="normal-case text-muted-foreground"> (required)</span>
+                </Label>
+                <Input
+                  id="secondary_port"
+                  type="number"
+                  required
+                  value={form.secondary_port}
+                  onChange={(e) => setForm({ ...form, secondary_port: e.target.value })}
+                  placeholder="502"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="secondary_unit_id">
+                  Backup unit ID
+                  <span className="normal-case text-muted-foreground"> (optional)</span>
+                </Label>
+                <Input
+                  id="secondary_unit_id"
+                  type="number"
+                  value={form.secondary_unit_id}
+                  onChange={(e) => setForm({ ...form, secondary_unit_id: e.target.value })}
+                  placeholder={form.unit_id || "1"}
+                />
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
       <div className="grid grid-cols-2 gap-3">
         <div className="space-y-1.5">
           <Label htmlFor="stale_after_sec">Stale after (sec)</Label>
@@ -856,6 +1072,78 @@ function DeviceForm({
                 onChange={(e) => setForm({ ...form, reconnect_max_ms: e.target.value })}
               />
             </div>
+          </div>
+        </details>
+      )}
+
+      {/* Device fault policy (Phase 2c / 2e.3) — acquired devices: Modbus + OPC UA */}
+      {(isModbus || isOpc) && (
+        <details className="rounded-md border bg-secondary/20 p-3 space-y-3" open={!isNew && form.fault_mode !== "missing"}>
+          <summary className="text-sm font-semibold cursor-pointer select-none">
+            Read-failure policy
+            <span className="text-xs text-muted-foreground font-normal ml-2">
+              (what a tag emits when a read fails — defaults to no value)
+            </span>
+          </summary>
+          <div className="space-y-3 mt-2">
+            <div className="space-y-1.5">
+              <Label htmlFor="fault_mode">On read failure</Label>
+              <select
+                id="fault_mode"
+                className="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm"
+                value={form.fault_mode}
+                onChange={(e) => setForm({ ...form, fault_mode: e.target.value })}
+              >
+                <option value="missing">Show nothing (Missing) — never fabricates data</option>
+                <option value="hold_last">Hold last good value (Held)</option>
+                <option value="substitute">Substitute a fixed value (Substituted)</option>
+              </select>
+              <p className="text-xs text-muted-foreground">
+                Held and Substituted values are flagged in reports and excluded from totals by default.
+              </p>
+            </div>
+
+            {form.fault_mode === "substitute" && (
+              <div className="space-y-1.5">
+                <Label htmlFor="substitute_value">Substitute value</Label>
+                <Input
+                  id="substitute_value"
+                  type="number"
+                  step="any"
+                  value={form.substitute_value}
+                  onChange={(e) => setForm({ ...form, substitute_value: e.target.value })}
+                />
+              </div>
+            )}
+
+            {form.fault_mode === "hold_last" && (
+              <div className="grid grid-cols-2 gap-3">
+                <div className="space-y-1.5">
+                  <Label htmlFor="hold_mode">Hold duration</Label>
+                  <select
+                    id="hold_mode"
+                    className="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm"
+                    value={form.hold_mode}
+                    onChange={(e) => setForm({ ...form, hold_mode: e.target.value })}
+                  >
+                    <option value="indefinite">Hold until next good read</option>
+                    <option value="max_age">Hold up to a max age, then Bad</option>
+                  </select>
+                </div>
+                {form.hold_mode === "max_age" && (
+                  <div className="space-y-1.5">
+                    <Label htmlFor="max_hold_sec">Max hold (seconds)</Label>
+                    <Input
+                      id="max_hold_sec"
+                      type="number"
+                      min="1"
+                      value={form.max_hold_sec}
+                      onChange={(e) => setForm({ ...form, max_hold_sec: e.target.value })}
+                    />
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </details>
       )}

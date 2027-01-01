@@ -120,6 +120,13 @@ from sqlalchemy import text
 
 from app.db import engine
 from app.historian import BufferedHistorianWriter, HistorianWriter, Sample
+from app.modbus.status import (
+    ST_HOLD_LAST,
+    ST_RANGE_WARN,
+    ST_READ_OK,
+    ST_STALE,
+    ST_SUBSTITUTED,
+)
 from app.local_buffer import LocalBuffer
 
 
@@ -314,6 +321,81 @@ class _SourceContext:
     # drift contaminating tag_values.time. See migration 0055.
     trust_server_timestamp: bool = False
 
+    # Phase 2e.2b — connection state, set by _connect_and_subscribe (True
+    # once the subscription is active, False the moment the connection ends).
+    # The continuous _disconnect_hold_loop reads this to decide whether to
+    # apply the fault policy: while connected the per-connection keep-alive
+    # handles freshness; while disconnected the hold loop holds/substitutes.
+    connected: bool = False
+
+    # Phase 2e — device fault policy (mirrors modbus _apply_fault_policy).
+    # Config comes from the owning device row (devices.fault_mode/...) via the
+    # LEFT JOIN in load_sources_from_db; last_good_by_tag / fault_state_by_tag
+    # are per-source runtime state. On a not-Good OPC status the policy holds
+    # the last good value or substitutes a configured one, using the SAME st
+    # bytes and st_reason strings as modbus so the render/totals layers treat
+    # OPC Held/Substituted identically.
+    fault_mode: str | None = None
+    substitute_value: float | None = None
+    hold_mode: str | None = None
+    max_hold_sec: float | None = None
+    last_good_by_tag: dict = field(default_factory=dict)
+    fault_state_by_tag: dict = field(default_factory=dict)
+
+    def apply_fault_policy(
+        self, tag_id: int, value_double, value_text, st: int, reason, now: float,
+    ):
+        """Return a possibly-rewritten (value_double, value_text, st, st_reason).
+
+        Good reads (st >= ST_READ_OK or ST_RANGE_WARN — for OPC that's the 192
+        Good band) are recorded as last-good and passed through. On a not-Good
+        read (OPC Uncertain=96 / Bad=0) the owning device's fault_mode applies:
+        'missing' leaves it untouched (default; never fabricates data);
+        'substitute' emits substitute_value flagged Substituted; 'hold_last'
+        reuses the last good value flagged Held, decaying to the real failure
+        once max_hold_sec is exceeded when hold_mode='max_age'. `now` is the
+        caller's monotonic clock (asyncio loop time), matching the watchdog.
+        """
+        if st >= ST_READ_OK or st == ST_RANGE_WARN:
+            self.last_good_by_tag[tag_id] = (value_double, value_text, now)
+            if self.fault_state_by_tag.get(tag_id) not in (None, "ok"):
+                self.fault_state_by_tag[tag_id] = "ok"
+            return value_double, value_text, st, reason
+
+        mode = self.fault_mode or "missing"
+        if mode == "missing":
+            return value_double, value_text, st, reason
+        if mode == "substitute":
+            sub = 0.0 if self.substitute_value is None else float(self.substitute_value)
+            self._note_fault(tag_id, "substituted")
+            return sub, None, ST_SUBSTITUTED, "SUBSTITUTED"
+        if mode == "hold_last":
+            lg = self.last_good_by_tag.get(tag_id)
+            if lg is None:
+                return value_double, value_text, st, reason  # nothing good yet
+            lg_val, lg_txt, lg_ts = lg
+            if (
+                self.hold_mode == "max_age"
+                and self.max_hold_sec
+                and (now - lg_ts) > self.max_hold_sec
+            ):
+                self._note_fault(tag_id, "expired")  # let the failure stand
+                return value_double, value_text, st, reason
+            self._note_fault(tag_id, "held")
+            return lg_val, lg_txt, ST_HOLD_LAST, "HOLD_LAST"
+        return value_double, value_text, st, reason
+
+    def _note_fault(self, tag_id: int, state: str) -> None:
+        """Edge-triggered logging: announce held/substituted once per
+        transition, not on every not-Good notification."""
+        prev = self.fault_state_by_tag.get(tag_id)
+        self.fault_state_by_tag[tag_id] = state
+        if prev != state and state in ("held", "substituted"):
+            log.warning(
+                "fault-policy: OPC tag %s on '%s' -> %s",
+                tag_id, self.source_name, state.upper(),
+            )
+
 
 class _SubHandler:
     """asyncua delivers DataChangeNotifications by calling this method
@@ -367,6 +449,14 @@ class _SubHandler:
                 t = datetime.now(timezone.utc)
             st, reason = _ua_status_to_st(mv.StatusCode)
             value_double, value_text = _coerce_value(val)
+
+            # Phase 2e — apply the owning device's fault policy before building
+            # the sample (mirrors modbus). `now` uses the same monotonic clock
+            # the watchdog uses, so max_age hold decays on a consistent base.
+            value_double, value_text, st, reason = self.ctx.apply_fault_policy(
+                tag_id, value_double, value_text, st, reason,
+                asyncio.get_event_loop().time(),
+            )
 
             sample = Sample(
                 tag_id=tag_id,
@@ -453,12 +543,16 @@ def load_sources_from_db() -> list[dict]:
     subscribing to nothing wastes a TCP session."""
     with engine.connect() as conn:
         rows = conn.execute(text("""
-            SELECT id, name, endpoint, security_policy, username, password,
-                   publishing_interval_ms, reconnect_min_sec, reconnect_max_sec,
-                   device_id, trust_server_timestamp
-            FROM opc_sources
-            WHERE is_enabled = TRUE
-            ORDER BY id
+            SELECT s.id, s.name, s.endpoint, s.security_policy, s.username, s.password,
+                   s.publishing_interval_ms, s.reconnect_min_sec, s.reconnect_max_sec,
+                   s.device_id, s.trust_server_timestamp,
+                   d.fault_mode, d.substitute_value, d.hold_mode, d.max_hold_sec
+            FROM opc_sources s
+            LEFT JOIN devices d ON d.id = s.device_id
+            WHERE s.is_enabled = TRUE
+              AND s.project_id NOT IN (
+                  SELECT id FROM projects WHERE status = 'archived')
+            ORDER BY s.id
         """)).mappings().all()
 
         result: list[dict] = []
@@ -511,6 +605,16 @@ class _SourceFingerprint:
     # Phase OPC-web.2.2: toggling trust_server_timestamp restarts the
     # worker via the reloader so the new value reaches _SourceContext.
     trust_server_timestamp: bool
+    # Phase 2e.2: the device fault policy reaches the worker via
+    # _SourceContext but lives on the devices row (not opc_sources), so a
+    # plain opc_sources.updated_at bump won't catch an edit to it. Include
+    # it here so changing devices.fault_mode / substitute_value / hold_mode
+    # / max_hold_sec restarts the worker and reloads the policy without a
+    # manual restart. NULL when the source has no linked device.
+    fault_mode: str | None
+    substitute_value: float | None
+    hold_mode: str | None
+    max_hold_sec: float | None
 
 
 def load_fingerprints_from_db() -> dict[int, _SourceFingerprint]:
@@ -526,15 +630,25 @@ def load_fingerprints_from_db() -> dict[int, _SourceFingerprint]:
     with engine.connect() as conn:
         rows = conn.execute(text("""
             SELECT s.id,
-                   s.is_enabled,
+                   -- Multi-Project: an archived project makes its sources read
+                   -- as disabled, so the reloader stops their subscriptions.
+                   (s.is_enabled AND p.status = 'active') AS is_enabled,
                    s.updated_at,
                    s.trust_server_timestamp,
+                   d.fault_mode,
+                   d.substitute_value,
+                   d.hold_mode,
+                   d.max_hold_sec,
                    MAX(m.created_at) AS last_mapping_change,
                    COUNT(m.id) AS mapping_count
             FROM opc_sources s
+            JOIN projects p ON p.id = s.project_id
             LEFT JOIN opc_tag_mappings m
                 ON m.opc_source_id = s.id
-            GROUP BY s.id, s.is_enabled, s.updated_at, s.trust_server_timestamp
+            LEFT JOIN devices d
+                ON d.id = s.device_id
+            GROUP BY s.id, s.is_enabled, p.status, s.updated_at, s.trust_server_timestamp,
+                     d.fault_mode, d.substitute_value, d.hold_mode, d.max_hold_sec
         """)).mappings().all()
         return {
             r["id"]: _SourceFingerprint(
@@ -543,6 +657,16 @@ def load_fingerprints_from_db() -> dict[int, _SourceFingerprint]:
                 last_mapping_change=r["last_mapping_change"],
                 mapping_count=int(r["mapping_count"]),
                 trust_server_timestamp=bool(r["trust_server_timestamp"]),
+                fault_mode=r["fault_mode"],
+                substitute_value=(
+                    float(r["substitute_value"])
+                    if r["substitute_value"] is not None else None
+                ),
+                hold_mode=r["hold_mode"],
+                max_hold_sec=(
+                    float(r["max_hold_sec"])
+                    if r["max_hold_sec"] is not None else None
+                ),
             )
             for r in rows
         }
@@ -557,11 +681,13 @@ def load_one_source_from_db(source_id: int) -> dict | None:
     eligibility check that startup does."""
     with engine.connect() as conn:
         s = conn.execute(text("""
-            SELECT id, name, endpoint, security_policy, username, password,
-                   publishing_interval_ms, reconnect_min_sec, reconnect_max_sec,
-                   device_id, is_enabled, trust_server_timestamp
-            FROM opc_sources
-            WHERE id = :id
+            SELECT s.id, s.name, s.endpoint, s.security_policy, s.username, s.password,
+                   s.publishing_interval_ms, s.reconnect_min_sec, s.reconnect_max_sec,
+                   s.device_id, s.is_enabled, s.trust_server_timestamp,
+                   d.fault_mode, d.substitute_value, d.hold_mode, d.max_hold_sec
+            FROM opc_sources s
+            LEFT JOIN devices d ON d.id = s.device_id
+            WHERE s.id = :id
         """), {"id": source_id}).mappings().first()
         if s is None or not s["is_enabled"]:
             return None
@@ -627,6 +753,52 @@ async def _keepalive_loop(
             ctx.last_value_by_tag[tag_id] = last
 
 
+async def _disconnect_hold_loop(
+    ctx: "_SourceContext",
+    stop_event: asyncio.Event,
+) -> None:
+    """Phase 2e.2b — while the source is DISCONNECTED, periodically apply the
+    device fault policy so the live value holds the last good reading (or
+    substitutes), decaying to a real failure once max_hold_sec elapses. This
+    mirrors modbus, which re-applies the policy on every failed poll cycle.
+
+    No-op while connected (the per-connection keep-alive owns liveness then).
+    No-op when fault_mode is missing/None: the value is left to age to STALE
+    on its own — we never fabricate data without an explicit policy.
+
+    Re-emitted samples carry the KEEPALIVE: marker so the flusher routes them
+    to latest_only (live view), never history — the outage shows as a history
+    gap, while the live/render layer reflects HELD / SUBSTITUTED / STALE.
+    """
+    while not stop_event.is_set():
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=OPC_KEEPALIVE_SEC)
+            break  # stop requested
+        except asyncio.TimeoutError:
+            pass
+        if ctx.connected:
+            continue  # live — keep-alive handles freshness
+        if not ctx.fault_mode or ctx.fault_mode == "missing":
+            continue  # no policy — let the value age to STALE naturally
+        now = asyncio.get_event_loop().time()
+        for tag_id, last in list(ctx.last_value_by_tag.items()):
+            value_double, value_text, st, reason = ctx.apply_fault_policy(
+                tag_id, last.value_double, last.value_text,
+                ST_STALE, "DISCONNECTED", now,
+            )
+            ctx.buffer.append(Sample(
+                tag_id=last.tag_id,
+                device_id=last.device_id,
+                register_block_id=last.register_block_id,
+                time=datetime.now(timezone.utc),
+                value_double=value_double,
+                value_text=value_text,
+                st=st,
+                st_reason="KEEPALIVE:" + (reason or ""),
+                source=last.source,
+            ))
+
+
 async def opc_source_worker(
     source: dict,
     buffer: _SampleBuffer,
@@ -654,6 +826,19 @@ async def opc_source_worker(
         tag_by_node=source["tag_by_node"],
         buffer=buffer,
         trust_server_timestamp=bool(source.get("trust_server_timestamp", False)),
+        fault_mode=source.get("fault_mode"),
+        substitute_value=source.get("substitute_value"),
+        hold_mode=source.get("hold_mode"),
+        max_hold_sec=source.get("max_hold_sec"),
+    )
+
+    # Phase 2e.2b — disconnect-hold runs continuously across reconnects so a
+    # dropped subscription still holds/substitutes per the device fault policy
+    # (decaying under max_age). Idle while connected.
+    hold_stop: asyncio.Event = asyncio.Event()
+    hold_task = asyncio.create_task(
+        _disconnect_hold_loop(ctx, hold_stop),
+        name=f"hold-{ctx.source_name}",
     )
 
     while not global_stop_event.is_set() and not restart_event.is_set():
@@ -685,6 +870,13 @@ async def opc_source_worker(
         except asyncio.TimeoutError:
             pass
         backoff = min(backoff * 2.0, backoff_max)
+
+    hold_stop.set()
+    hold_task.cancel()
+    try:
+        await hold_task
+    except (asyncio.CancelledError, Exception):
+        pass
 
     log.info("[%s] worker exiting", name)
 
@@ -758,6 +950,7 @@ async def _connect_and_subscribe(
             "[%s] subscription active (%d/%d nodes)",
             ctx.source_name, subscribed, len(ctx.tag_by_node),
         )
+        ctx.connected = True  # Phase 2e.2b — hold loop stands down while live
         # Phase OPC-web.2.3 server clock probe - non-blocking
         # observability. Logs drift and persists to opc_sources for
         # the UI. Does NOT change which timestamp the worker writes
@@ -815,6 +1008,7 @@ async def _connect_and_subscribe(
                     f"no samples for >{_format_stall_threshold(source)}s"
                 )
         finally:
+            ctx.connected = False  # Phase 2e.2b — disconnect: hold loop takes over
             watchdog_task.cancel()
             keepalive_stop.set()
             keepalive_task.cancel()
@@ -1308,8 +1502,26 @@ async def main() -> None:
     # "what the reloader thinks it spawned" — without it, a config
     # change landing between the two loads could cause the reloader
     # to immediately decide the freshly-spawned worker is stale.
-    fingerprints = load_fingerprints_from_db()
-    sources = load_sources_from_db()
+    # Phase 2e.2c — tolerate Postgres not being ready at startup (right after
+    # `docker compose up`, or while postgres is restarting/recovering). Without
+    # this the initial load throws and the whole process crashes with an
+    # alarming traceback, recovering only via Docker's restart policy. Retry
+    # with capped backoff and a concise one-line message, mirroring how the
+    # reloader loop already tolerates transient DB errors on each tick.
+    attempt = 0
+    while True:
+        try:
+            fingerprints = load_fingerprints_from_db()
+            sources = load_sources_from_db()
+            break
+        except Exception as e:
+            attempt += 1
+            wait = min(2.0 * attempt, 15.0)
+            log.warning(
+                "opc_supervisor: database not ready (%s: %s) — retrying in %.0fs",
+                type(e).__name__, e, wait,
+            )
+            await asyncio.sleep(wait)
     log.info(
         "opc_supervisor: loaded %d enabled source(s) with mappings",
         len(sources),
