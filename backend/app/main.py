@@ -21,6 +21,7 @@ from app.api import (
     channels,
     devices,
     diagnostics,
+    projects,
     engineering_units,
     frames,
     groups,
@@ -53,6 +54,12 @@ app = FastAPI(
 # inside the middleware's policy table. See app/auth/rbac_middleware.py.
 from app.auth.rbac_middleware import RBACMiddleware
 app.add_middleware(RBACMiddleware)
+
+# License gate — added AFTER RBAC so it runs OUTERMOST: an expired/missing
+# license blocks /api/* before anything else. No-op unless LICENSE_ENFORCE=true.
+from app.licensing import LicenseMiddleware, router as license_router
+app.add_middleware(LicenseMiddleware)
+app.include_router(license_router)
 
 
 @app.get("/")
@@ -105,6 +112,9 @@ def _next_health_cycle() -> int:
     _HEALTH_CYCLE_COUNT += 1
     return _HEALTH_CYCLE_COUNT
 
+
+# Multi-Project (Phase MP) — projects CRUD + archive/restore + active switch
+app.include_router(projects.router)
 
 # Phase 3 routers
 app.include_router(channels.router)

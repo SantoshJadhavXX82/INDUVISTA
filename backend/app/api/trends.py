@@ -23,6 +23,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from app.auth import get_active_project_id
 from app.db import get_session
 from app.config import settings
 
@@ -1140,14 +1141,16 @@ class TrendView(TrendViewBase):
 @router.get("/views", response_model=list[TrendView])
 def list_views(
     db: Annotated[Session, Depends(get_session)],
+    project_id: Annotated[int, Depends(get_active_project_id)],
 ) -> list[TrendView]:
     """List saved views, most recently updated first."""
     sql = text("""
         SELECT id, name, description, config_json, created_at, updated_at
         FROM trend_views
+        WHERE project_id = :pid
         ORDER BY updated_at DESC
     """)
-    rows = db.execute(sql).mappings().all()
+    rows = db.execute(sql, {"pid": project_id}).mappings().all()
     return [
         TrendView(
             id=r["id"],
@@ -1165,6 +1168,7 @@ def list_views(
 def create_view(
     view: TrendViewCreate,
     db: Annotated[Session, Depends(get_session)],
+    project_id: Annotated[int, Depends(get_active_project_id)],
 ) -> TrendView:
     """Save a new view. Until Auth lands, owner_user_id is NULL — the
     unique index on (owner_user_id, name) makes names unique in this
@@ -1176,8 +1180,8 @@ def create_view(
 
     import json
     sql = text("""
-        INSERT INTO trend_views (name, description, config_json, owner_user_id)
-        VALUES (:name, :description, CAST(:config AS jsonb), NULL)
+        INSERT INTO trend_views (name, description, config_json, owner_user_id, project_id)
+        VALUES (:name, :description, CAST(:config AS jsonb), NULL, :project_id)
         RETURNING id, created_at, updated_at
     """)
     try:
@@ -1185,6 +1189,7 @@ def create_view(
             "name": view.name.strip(),
             "description": view.description,
             "config": json.dumps(view.config.model_dump(mode="json")),
+            "project_id": project_id,
         }).mappings().one()
         db.commit()
     except Exception as e:

@@ -34,6 +34,9 @@ from app.services.report_defaults import get_default_style
 from app.services.report_render import render_report
 from app.services.report_formats import render_html, build_report_data, to_json, to_xml
 from app.services.report_aggregate import resolve_report_context
+from app.utils.timezone import get_app_timezone
+from app.utils.integrity import sha256_file
+from app.utils.signing import sign_digest
 from app.services.report_revisions import effective_definition, document_header
 from app.services.report_jobs import record_job
 from app.workers.report_schedule import due_instant, tag_condition_fires
@@ -89,6 +92,8 @@ def _load_jobs(db) -> list[dict[str, Any]]:
         LEFT JOIN report_trigger_state s
                ON s.report_id = d.id AND s.trigger_id = t.id
         WHERE d.enabled = true AND t.enabled = true
+          -- Multi-Project: archived projects do not fire reports.
+          AND d.project_id NOT IN (SELECT id FROM projects WHERE status = 'archived')
     """)
     return [dict(r._mapping) for r in db.execute(sql)]
 
@@ -188,19 +193,27 @@ def _record(db, job: dict[str, Any], trigger_kind: str, snapshot_at: datetime,
             file_path: Optional[str] = None, byte_size: Optional[int] = None,
             error: Optional[str] = None) -> None:
     """Insert one report_records row — one per delivered/attempted format."""
+    checksum = sha256_file(file_path) if (status == "ok" and file_path) else None
+    sig = sign_digest(checksum) if checksum else None
     db.execute(text("""
         INSERT INTO report_records
             (report_id, report_name, category, trigger_id, trigger_kind,
              snapshot_at, period_start, period_end, fmt, file_path, byte_size,
-             status, error)
+             status, error, checksum,
+             signature, sig_algorithm, sig_key_fingerprint, signed_at)
         VALUES (:rid, :rn, :cat, :tid, :tk, :snap, :ps, :pe, :fmt, :fp, :sz,
-                :st, :err)
+                :st, :err, :chk,
+                :sig, :sigalg, :sigfp,
+                CASE WHEN :sig IS NULL THEN NULL ELSE now() END)
     """), {"rid": job["report_id"], "rn": job["report_name"],
            "cat": job.get("category"), "tid": job.get("trigger_id"),
            "tk": trigger_kind, "snap": snapshot_at,
            "ps": job.get("_period_start"), "pe": job.get("_period_end"),
            "fmt": fmt, "fp": file_path, "sz": byte_size, "st": status,
-           "err": error})
+           "err": error, "chk": checksum,
+           "sig": (sig["signature"] if sig else None),
+           "sigalg": (sig["algorithm"] if sig else None),
+           "sigfp": (sig["key_fingerprint"] if sig else None)})
 
 
 # --------------------------------------------------------------- render+deliver
@@ -244,7 +257,7 @@ def _fire(db, job: dict[str, Any], tz: ZoneInfo, snapshot_at: datetime,
                        "detail": (f"revision {active_rev_id}" if active_rev_id else "live")})
         _stage = "data"
         _t_data = time.monotonic()
-        ctx, window = resolve_report_context(db, report_id, APP_TZ, snapshot_at, tag_ids)
+        ctx, window = resolve_report_context(db, report_id, tz.key, snapshot_at, tag_ids)
         stages.append({"seq": 2, "stage": "data", "status": "ok", "n": len(tag_ids),
                        "bytes": None, "ms": int((time.monotonic() - _t_data) * 1000),
                        "detail": f"{len(tag_ids)} tag(s)"})
@@ -456,6 +469,14 @@ def _tick(db, tz: ZoneInfo) -> int:
     return fired
 
 
+def _resolve_tz() -> ZoneInfo:
+    """Current plant timezone (DB-backed, 60s-cached) with UTC fallback."""
+    try:
+        return ZoneInfo(get_app_timezone())
+    except Exception:
+        return ZoneInfo("UTC")
+
+
 def run() -> None:
     logging.basicConfig(
         level=logging.INFO,
@@ -470,14 +491,8 @@ def run() -> None:
         return
 
     _install_sig_handlers()
-    try:
-        tz = ZoneInfo(APP_TZ)
-    except Exception:
-        log.warning("bad APP_TIMEZONE '%s'; falling back to UTC", APP_TZ)
-        tz = ZoneInfo("UTC")
-
     log.info("report_scheduler starting (tick=%.0fs, tz=%s, max_catchup=%.0fm)",
-             TICK_SEC, APP_TZ, MAX_CATCHUP_MIN)
+             TICK_SEC, get_app_timezone(), MAX_CATCHUP_MIN)
 
     if WARMUP_SEC > 0:
         _responsive_sleep(WARMUP_SEC)
@@ -489,7 +504,7 @@ def run() -> None:
         cycle_start = time.monotonic()
         try:
             with SessionLocal() as db:
-                n = _tick(db, tz)
+                n = _tick(db, _resolve_tz())
                 if n:
                     log.info("tick fired %d report(s)", n)
         except Exception:

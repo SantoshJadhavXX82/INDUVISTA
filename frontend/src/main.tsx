@@ -4,6 +4,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { BrowserRouter } from "react-router";
 import App from "@/App";
 import { AuthProvider } from "@/lib/auth";  // Phase 21 - AuthProvider
+import { ProjectProvider } from "@/lib/project";  // Multi-Project Phase MP
 import "@/index.css";
 
 // Phase 18 — apply the saved theme SYNCHRONOUSLY before any React render.
@@ -41,7 +42,9 @@ createRoot(document.getElementById("root")!).render(
     <QueryClientProvider client={queryClient}>
       <BrowserRouter>
         <AuthProvider>
-          <App />
+          <ProjectProvider>
+            <App />
+          </ProjectProvider>
         </AuthProvider>
       </BrowserRouter>
     </QueryClientProvider>

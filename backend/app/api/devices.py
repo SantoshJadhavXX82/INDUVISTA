@@ -23,6 +23,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.api._helpers import handle_integrity_error, sql_col
+from app.auth import get_active_project_id
 from app.db import get_session
 from app.utils.audit import audit, AuditEvent
 
@@ -206,12 +207,14 @@ def _full_dev(row) -> dict[str, Any]:
 @router.get("/devices", response_model=list[DeviceResponse])
 def list_devices(
     db: Annotated[Session, Depends(get_session)],
+    project_id: Annotated[int, Depends(get_active_project_id)],
     channel_id: Annotated[int | None, Query(description="Filter by channel id")] = None,
 ):
     # Stage 6 (Phase OPC-web.2.2.b): hide soft-deleted devices from LIST.
     # Admin paths (GET/PATCH/DELETE /devices/{id}) bypass this filter.
-    sql = _DEVICE_SELECT + " WHERE d.deleted_at IS NULL"
-    params: dict = {}
+    # Multi-Project: scope to the caller's active project.
+    sql = _DEVICE_SELECT + " WHERE d.deleted_at IS NULL AND d.project_id = :pid"
+    params: dict = {"pid": project_id}
     if channel_id is not None:
         sql += " AND d.channel_id = :channel_id"
         params["channel_id"] = channel_id
@@ -252,6 +255,15 @@ def create_device(
             "connection_mode 'redundant' requires secondary_host and secondary_port",
         )
 
+    # Multi-Project: a device inherits its channel's project (denormalized
+    # onto devices.project_id so list/scoping reads one indexed column).
+    device_project_id = db.execute(
+        text("SELECT project_id FROM channels WHERE id = :c"),
+        {"c": body.channel_id},
+    ).scalar()
+    if device_project_id is None:
+        raise HTTPException(400, f"channel {body.channel_id} not found")
+
     try:
         new_id = db.execute(
             text("""
@@ -264,7 +276,8 @@ def create_device(
                     manual_override, enabled,
                     request_timeout_ms, retry_count,
                     reconnect_initial_ms, reconnect_max_ms,
-                    fault_mode, substitute_value, hold_mode, max_hold_sec
+                    fault_mode, substitute_value, hold_mode, max_hold_sec,
+                    project_id
                 )
                 VALUES (
                     :channel_id, :name, :description, :protocol,
@@ -275,11 +288,12 @@ def create_device(
                     :manual_override, :enabled,
                     :request_timeout_ms, :retry_count,
                     :reconnect_initial_ms, :reconnect_max_ms,
-                    :fault_mode, :substitute_value, :hold_mode, :max_hold_sec
+                    :fault_mode, :substitute_value, :hold_mode, :max_hold_sec,
+                    :project_id
                 )
                 RETURNING id
             """),
-            body.model_dump(),
+            {**body.model_dump(), "project_id": device_project_id},
         ).scalar_one()
         db.commit()
     except IntegrityError as e:

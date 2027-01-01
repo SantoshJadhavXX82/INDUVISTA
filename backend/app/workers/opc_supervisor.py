@@ -550,6 +550,8 @@ def load_sources_from_db() -> list[dict]:
             FROM opc_sources s
             LEFT JOIN devices d ON d.id = s.device_id
             WHERE s.is_enabled = TRUE
+              AND s.project_id NOT IN (
+                  SELECT id FROM projects WHERE status = 'archived')
             ORDER BY s.id
         """)).mappings().all()
 
@@ -628,7 +630,9 @@ def load_fingerprints_from_db() -> dict[int, _SourceFingerprint]:
     with engine.connect() as conn:
         rows = conn.execute(text("""
             SELECT s.id,
-                   s.is_enabled,
+                   -- Multi-Project: an archived project makes its sources read
+                   -- as disabled, so the reloader stops their subscriptions.
+                   (s.is_enabled AND p.status = 'active') AS is_enabled,
                    s.updated_at,
                    s.trust_server_timestamp,
                    d.fault_mode,
@@ -638,11 +642,12 @@ def load_fingerprints_from_db() -> dict[int, _SourceFingerprint]:
                    MAX(m.created_at) AS last_mapping_change,
                    COUNT(m.id) AS mapping_count
             FROM opc_sources s
+            JOIN projects p ON p.id = s.project_id
             LEFT JOIN opc_tag_mappings m
                 ON m.opc_source_id = s.id
             LEFT JOIN devices d
                 ON d.id = s.device_id
-            GROUP BY s.id, s.is_enabled, s.updated_at, s.trust_server_timestamp,
+            GROUP BY s.id, s.is_enabled, p.status, s.updated_at, s.trust_server_timestamp,
                      d.fault_mode, d.substitute_value, d.hold_mode, d.max_hold_sec
         """)).mappings().all()
         return {

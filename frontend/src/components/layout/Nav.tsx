@@ -35,12 +35,12 @@ import {
   ChevronDown, ChevronRight,
   ScanLine, Radio, Zap, FileClock,
   Ruler, Palette, ListChecks, Tag, Hash, ArrowLeftRight, Network, ListTree,
+  Building2,
   // Phase OPC-web.3 — OPC UA sources nav icon
   Wifi,
   Settings,
   UserCog,
   FileBarChart,
-  PieChart,
   HelpCircle, Info,
   type LucideIcon,
   FileCog,
@@ -97,11 +97,15 @@ function useEntries(alarmCount: number): Section[] {
       children: [
         { kind: "leaf", to: "/dashboard", label: "Dashboard", icon: Gauge },
         { kind: "leaf", to: "/trend",     label: "Trend",     icon: TrendingUp, matchPrefix: "/trend" },
-        { kind: "leaf", to: "/reports",   label: "Reports",   icon: FileBarChart, matchPrefix: "/reports" },
-        { kind: "leaf", to: "/explorer",  label: "Explorer",  icon: PieChart, matchPrefix: "/explorer" },
-        { kind: "leaf", to: "/reports/config", label: "Report Config", icon: FileCog, matchPrefix: "/reports/config" },
-        { kind: "leaf", to: "/reports/manager", label: "Report Manager", icon: FileClock, matchPrefix: "/reports/manager" },
-        { kind: "leaf", to: "/reports/diagnostics", label: "Report Diagnostics", icon: HeartPulse, matchPrefix: "/reports/diagnostics" },
+        {
+          kind: "group", id: "reports", label: "Reports", icon: FileBarChart, color: "blue",
+          matchPrefix: "/reports", children: [
+            { kind: "leaf", to: "/reports",             label: "Overview",    icon: FileBarChart },
+            { kind: "leaf", to: "/reports/config",      label: "Config",      icon: FileCog,    matchPrefix: "/reports/config" },
+            { kind: "leaf", to: "/reports/manager",     label: "Manager",     icon: FileClock,  matchPrefix: "/reports/manager" },
+            { kind: "leaf", to: "/reports/diagnostics", label: "Diagnostics", icon: HeartPulse, matchPrefix: "/reports/diagnostics" },
+          ],
+        },
         {
           kind: "leaf", to: "/alarms", label: "Alarms",
           // When alarms are firing, swap the static Bell for the animated
@@ -131,6 +135,7 @@ function useEntries(alarmCount: number): Section[] {
       kind: "section",
       label: "Configure",
       children: [
+        { kind: "leaf", to: "/config/projects", label: "Projects",         icon: Building2,  matchPrefix: "/config/projects" },
         { kind: "leaf", to: "/config/channels", label: "Networks",         icon: Network,    matchPrefix: "/config/channels" },
         { kind: "leaf", to: "/config/devices",  label: "Devices",          icon: Cpu,        matchPrefix: "/config/devices" },
         { kind: "leaf", to: "/config/blocks",   label: "Register blocks",  icon: ListTree,   matchPrefix: "/config/blocks" },
@@ -248,6 +253,8 @@ const NAV_TILE_COLORS: Record<string, string> = {
   "/explorer": "purple",
   "/reports": "indigo",
   "/reports/config": "orange",
+  "/reports/manager": "teal",
+  "/reports/diagnostics": "pink",
   "/trend": "teal",
   "/alarms": "red",
   "/tags": "green",
@@ -255,6 +262,7 @@ const NAV_TILE_COLORS: Record<string, string> = {
   "/audit-log": "gray",
   "/data-gaps": "orange",
   "/historian": "indigo",
+  "/config/projects": "blue",
   "/config/channels": "teal",
   "/config/devices": "blue",
   "/config/blocks": "indigo",

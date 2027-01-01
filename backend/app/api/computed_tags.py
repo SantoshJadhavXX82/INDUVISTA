@@ -37,6 +37,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.auth import get_active_project_id
 from app.db import get_session
 from app.utils.audit import audit, AuditEvent
 
@@ -346,11 +347,13 @@ def _validate_output_tag(
 @router.get("", response_model=list[ComputedTagResponse])
 def list_computed_tags(
     db: Annotated[Session, Depends(get_session)],
+    project_id: Annotated[int, Depends(get_active_project_id)],
     device_id: int | None = Query(None, description="Filter to a single device"),
     enabled: bool | None = Query(None),
 ):
-    sql = _SELECT + " WHERE TRUE"
-    params: dict = {}
+    # Multi-Project: a computed tag IS a tag (ct.id = tags.id); scope by it.
+    sql = _SELECT + " WHERE t.project_id = :pid"
+    params: dict = {"pid": project_id}
     if device_id is not None:
         sql += " AND t.device_id = :device_id"
         params["device_id"] = device_id

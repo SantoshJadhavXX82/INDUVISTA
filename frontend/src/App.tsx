@@ -4,6 +4,7 @@ import AppShell from "@/components/layout/AppShell";
 import { TimeFormatProvider } from "@/lib/timeFormat";
 import { PageSkeleton } from "@/components/ui/skeleton";
 import { Toaster } from "@/components/ui/toaster";
+import LicenseGate from "@/components/LicenseGate";
 // Phase 21 - auth gate
 import Login from "@/pages/Login";
 import RequireAuth from "@/components/RequireAuth";
@@ -17,7 +18,6 @@ const RegisterBrowser = lazy(() => import("@/pages/RegisterBrowser"));
 const DataGaps = lazy(() => import("@/pages/DataGaps"));
 const Historian = lazy(() => import("@/pages/Historian"));
 const Reports = lazy(() => import("@/pages/Reports"));
-const Explorer = lazy(() => import("@/pages/Explorer"));
 const ReportsConfig = lazy(() => import("@/pages/ReportsConfig"));
 const About = lazy(() => import("@/pages/About"));
 const Help = lazy(() => import("@/pages/Help"));
@@ -50,10 +50,13 @@ const OpcSources = lazy(() => import("@/pages/OpcSources"));
 // Phase RM.1 - Report Manager
 const ReportManager = lazy(() => import("@/pages/ReportManager"));
 const ReportDiagnostics = lazy(() => import("@/pages/ReportDiagnostics"));
+// Multi-Project Phase MP — projects management
+const Projects = lazy(() => import("@/pages/Projects"));
 
 export default function App() {
   return (
     <TimeFormatProvider>
+      <LicenseGate>
       <Routes>
         {/* Phase 21 - login lives OUTSIDE the shell (no nav/header). */}
         <Route path="/login" element={<Login />} />
@@ -69,6 +72,7 @@ export default function App() {
           }
         />
       </Routes>
+      </LicenseGate>
       <Toaster />
     </TimeFormatProvider>
   );
@@ -90,7 +94,6 @@ function AuthedRoutes() {
         <Route path="/data-gaps" element={<DataGaps />} />
         <Route path="/historian" element={<Historian />} />
         <Route path="/reports" element={<Reports />} />
-        <Route path="/explorer" element={<Explorer />} />
         <Route path="/reports/config" element={<ReportsConfig />} />
         <Route path="/reports/manager" element={<ReportManager />} />
         <Route path="/reports/diagnostics" element={<ReportDiagnostics />} />
@@ -113,6 +116,9 @@ function AuthedRoutes() {
 
         {/* Phase OPC-web.3 — OPC UA sources management */}
         <Route path="/config/opc-sources" element={<OpcSources />} />
+
+        {/* Multi-Project Phase MP — projects management */}
+        <Route path="/config/projects" element={<Projects />} />
 
         {/* Phase 8.5 — Modbus TCP/IP tools grouped under /modbus */}
         <Route path="/modbus" element={<ModbusLayout />}>

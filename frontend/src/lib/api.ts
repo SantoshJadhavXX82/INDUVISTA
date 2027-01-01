@@ -10,6 +10,7 @@
  * In production, the same path will be served from the FastAPI host.
  */
 import { TOKEN_KEY, USER_KEY } from "@/lib/auth";
+import { projectHeader } from "@/lib/projectKey";
 
 class ApiError extends Error {
   constructor(public status: number, public detail: string) {
@@ -39,7 +40,7 @@ function handleUnauthorized() {
 }
 
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
-  const headers: Record<string, string> = { ...authHeader() };
+  const headers: Record<string, string> = { ...authHeader(), ...projectHeader() };
   if (body) headers["Content-Type"] = "application/json";
 
   const res = await fetch(`/api${path}`, {

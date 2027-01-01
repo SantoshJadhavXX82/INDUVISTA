@@ -140,6 +140,8 @@ def load_polling_config() -> list[dict]:
                 JOIN channels c ON c.id = d.channel_id
                 WHERE d.enabled = TRUE
                   AND d.deleted_at IS NULL
+                  AND d.project_id NOT IN (
+                      SELECT id FROM projects WHERE status = 'archived')
                 ORDER BY d.id
             """)).mappings()
         ]

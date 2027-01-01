@@ -28,6 +28,8 @@ from sqlalchemy.orm import Session
 
 from app.db import get_session
 from app.utils.audit import audit, AuditEvent
+from app.utils.integrity import sha256_bytes
+from app.utils.signing import sign_digest
 from app.config import settings
 
 def _iv_watermark(db, ctx) -> str | None:
@@ -60,7 +62,7 @@ from app.services.report_revisions import (
     effective_definition, document_header,
 )
 from app.services.report_jobs import record_job, list_jobs
-from app.auth import get_current_user, CurrentUser, require_role, Role
+from app.auth import get_current_user, CurrentUser, require_role, Role, get_active_project_id
 from app.services.report_defaults import get_default_style, set_default_style
 
 router = APIRouter(prefix="/api/report-config", tags=["report-config"])
@@ -277,9 +279,13 @@ def _def_row(db: Session, def_id: int) -> DefinitionResponse:
 
 
 @router.get("/definitions", response_model=list[DefinitionResponse])
-def list_definitions(db: Annotated[Session, Depends(get_session)]):
+def list_definitions(
+    db: Annotated[Session, Depends(get_session)],
+    project_id: Annotated[int, Depends(get_active_project_id)],
+):
     rows = db.execute(text(
-        "SELECT id FROM report_definitions ORDER BY name")).all()
+        "SELECT id FROM report_definitions WHERE project_id = :pid ORDER BY name"),
+        {"pid": project_id}).all()
     return [_def_row(db, r[0]) for r in rows]
 
 
@@ -315,23 +321,25 @@ def get_definition(def_id: int, db: Annotated[Session, Depends(get_session)]):
 
 @router.post("/definitions", response_model=DefinitionResponse, status_code=201)
 def create_definition(body: DefinitionCreate, request: Request,
-                      db: Annotated[Session, Depends(get_session)]):
+                      db: Annotated[Session, Depends(get_session)],
+                      project_id: Annotated[int, Depends(get_active_project_id)]):
     try:
         params = body.model_dump()
         params["template_blocks"] = (
             json.dumps(params.get("template_blocks"))
             if params.get("template_blocks") is not None else None
         )
+        params["project_id"] = project_id
         new_id = db.execute(text("""
             INSERT INTO report_definitions
                 (name, description, category, report_type, template_html,
                  template_mode, template_blocks,
                  page_size, orientation, report_code, area, equipment,
-                 owner_dept, enabled)
+                 owner_dept, enabled, project_id)
             VALUES (:name, :description, :category, :report_type, :template_html,
                     :template_mode, CAST(:template_blocks AS JSONB),
                     :page_size, :orientation, :report_code, :area, :equipment,
-                    :owner_dept, :enabled)
+                    :owner_dept, :enabled, :project_id)
             RETURNING id
         """), params).scalar_one()
         db.commit()
@@ -403,29 +411,32 @@ def delete_definition(def_id: int, request: Request,
 # Triggers
 # ===========================================================================
 @router.get("/triggers", response_model=list[TriggerResponse])
-def list_triggers(db: Annotated[Session, Depends(get_session)]):
+def list_triggers(db: Annotated[Session, Depends(get_session)],
+                  project_id: Annotated[int, Depends(get_active_project_id)]):
     rows = db.execute(text(
-        "SELECT * FROM report_triggers ORDER BY owner_report_id NULLS FIRST, name"
-    )).mappings().all()
+        "SELECT * FROM report_triggers WHERE project_id = :pid "
+        "ORDER BY owner_report_id NULLS FIRST, name"
+    ), {"pid": project_id}).mappings().all()
     return [TriggerResponse(**dict(r)) for r in rows]
 
 
 @router.post("/triggers", response_model=TriggerResponse, status_code=201)
 def create_trigger(body: TriggerCreate, request: Request,
-                   db: Annotated[Session, Depends(get_session)]):
+                   db: Annotated[Session, Depends(get_session)],
+                   project_id: Annotated[int, Depends(get_active_project_id)]):
     try:
         new_id = db.execute(text("""
             INSERT INTO report_triggers
                 (name, description, trigger_type, owner_report_id, period,
                  at_minute, at_time_min, day_of_month, month_of_year,
                  day_of_week, days_of_week, interval_minutes, cron_expr, run_at,
-                 tag_id, tag_edge, tag_op, tag_value, tag_expr, enabled)
+                 tag_id, tag_edge, tag_op, tag_value, tag_expr, enabled, project_id)
             VALUES (:name, :description, :trigger_type, :owner_report_id, :period,
                     :at_minute, :at_time_min, :day_of_month, :month_of_year,
                     :day_of_week, :days_of_week, :interval_minutes, :cron_expr, :run_at,
-                    :tag_id, :tag_edge, :tag_op, :tag_value, :tag_expr, :enabled)
+                    :tag_id, :tag_edge, :tag_op, :tag_value, :tag_expr, :enabled, :project_id)
             RETURNING id
-        """), body.model_dump()).scalar_one()
+        """), {**body.model_dump(), "project_id": project_id}).scalar_one()
         db.commit()
     except IntegrityError as e:
         db.rollback()
@@ -486,21 +497,25 @@ def delete_trigger(trig_id: int, request: Request,
 # Destinations
 # ===========================================================================
 @router.get("/destinations", response_model=list[DestinationResponse])
-def list_destinations(db: Annotated[Session, Depends(get_session)]):
-    rows = db.execute(text("SELECT * FROM report_destinations ORDER BY name")).mappings().all()
+def list_destinations(db: Annotated[Session, Depends(get_session)],
+                      project_id: Annotated[int, Depends(get_active_project_id)]):
+    rows = db.execute(text(
+        "SELECT * FROM report_destinations WHERE project_id = :pid ORDER BY name"
+    ), {"pid": project_id}).mappings().all()
     return [DestinationResponse(**dict(r)) for r in rows]
 
 
 @router.post("/destinations", response_model=DestinationResponse, status_code=201)
 def create_destination(body: DestinationCreate, request: Request,
-                       db: Annotated[Session, Depends(get_session)]):
+                       db: Annotated[Session, Depends(get_session)],
+                       project_id: Annotated[int, Depends(get_active_project_id)]):
     try:
         new_id = db.execute(text("""
             INSERT INTO report_destinations
-                (name, description, dest_type, target, enabled, owner_report_id, default_fmts)
-            VALUES (:name, :description, :dest_type, :target, :enabled, :owner_report_id, :default_fmts)
+                (name, description, dest_type, target, enabled, owner_report_id, default_fmts, project_id)
+            VALUES (:name, :description, :dest_type, :target, :enabled, :owner_report_id, :default_fmts, :project_id)
             RETURNING id
-        """), body.model_dump()).scalar_one()
+        """), {**body.model_dump(), "project_id": project_id}).scalar_one()
         db.commit()
     except IntegrityError as e:
         db.rollback()
@@ -844,11 +859,16 @@ def render_definition(
             import logging as _logging
             _logging.getLogger(__name__).warning(
                 "report '%s': on-demand archive write failed: %s", row["name"], _e)
+    _chk = (sha256_bytes(out_bytes) if status == "ok" else None)
+    _sig = sign_digest(_chk) if _chk else None
     db.execute(text("""
         INSERT INTO report_records
             (report_id, report_name, category, trigger_kind, snapshot_at,
-             period_start, period_end, fmt, file_path, byte_size, status, error)
-        VALUES (:rid, :name, :cat, 'manual', :snap, :ps, :pe, :fmt, :fp, :size, :status, :err)
+             period_start, period_end, fmt, file_path, byte_size, status, error, checksum,
+             signature, sig_algorithm, sig_key_fingerprint, signed_at)
+        VALUES (:rid, :name, :cat, 'manual', :snap, :ps, :pe, :fmt, :fp, :size, :status, :err, :chk,
+                :sig, :sigalg, :sigfp,
+                CASE WHEN :sig IS NULL THEN NULL ELSE now() END)
     """), {
         "rid": def_id, "name": row["name"], "cat": row["category"],
         "snap": snapshot_at,
@@ -858,6 +878,10 @@ def render_definition(
         "fp": archive_fp,
         "size": (len(out_bytes) if status == "ok" else None),
         "status": status, "err": err,
+        "chk": _chk,
+        "sig": (_sig["signature"] if _sig else None),
+        "sigalg": (_sig["algorithm"] if _sig else None),
+        "sigfp": (_sig["key_fingerprint"] if _sig else None),
     })
     record_job(db, report_id=def_id, report_name=row["name"], trigger_kind="on_demand",
                revision_id=active_rev_id, formats=format,

@@ -48,8 +48,11 @@ from pydantic import BaseModel
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from app.config import settings
+from app.utils.timezone import get_app_timezone
+from app.auth import get_active_project_id
 from app.db import get_session
+from app.utils.integrity import sha256_file
+from app.utils import signing
 
 log = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/report-manager", tags=["report-manager"])
@@ -57,7 +60,7 @@ router = APIRouter(prefix="/api/report-manager", tags=["report-manager"])
 # --------------------------------------------------------------------------- tz
 def _app_tz() -> ZoneInfo:
     try:
-        return ZoneInfo(settings.app_timezone)
+        return ZoneInfo(get_app_timezone())
     except Exception:
         return ZoneInfo("UTC")
 
@@ -156,6 +159,16 @@ def _triggered_by(trigger_kind: Optional[str]) -> str:
     return _TRIGGER_LABELS.get(trigger_kind, trigger_kind.replace("_", " ").title())
 
 
+def _trigger_label(trigger_name: Optional[str], trigger_kind: Optional[str]) -> str:
+    """Folder label for grouping in Report Manager: the specific trigger's
+    name if known, else a bucket for on-demand or orphaned/legacy rows."""
+    if trigger_name:
+        return trigger_name
+    if trigger_kind in ("manual", "on_demand"):
+        return "On demand"
+    return "Unattributed"
+
+
 def _status_label(record_status: Optional[str], file_exists: bool) -> str:
     if record_status == "error":
         return "FAILED"
@@ -174,10 +187,16 @@ class FileRow(BaseModel):
     fmt: str                        # uppercased
     byte_size: Optional[int]
     triggered_by: str
+    trigger_id: Optional[int]
+    trigger_label: str
     status: str                     # SUCCESS | FAILED | MISSING
     file_exists: bool
     archived: bool
     error: Optional[str]
+    checksum: Optional[str]
+    signed: bool
+    sig_algorithm: Optional[str]
+    sig_key_fingerprint: Optional[str]
 
 
 class DateGroup(BaseModel):
@@ -232,6 +251,7 @@ def _window_utc(rng: str, start: Optional[str], end: Optional[str]) -> tuple[Opt
 @router.get("/files", response_model=FilesResponse)
 def list_files(
     db: Annotated[Session, Depends(get_session)],
+    project_id: Annotated[int, Depends(get_active_project_id)],
     range: str = Query("30_days", pattern="^(today|7_days|30_days|custom)$"),
     start: Optional[str] = Query(None, description="YYYY-MM-DD (custom range)"),
     end: Optional[str] = Query(None, description="YYYY-MM-DD (custom range)"),
@@ -245,8 +265,9 @@ def list_files(
     tz = _app_tz()
     start_utc, end_utc = _window_utc(range, start, end)
 
-    where = ["1=1"]
-    params: dict[str, Any] = {"tz": settings.app_timezone, "lim": limit + 1}
+    # Multi-Project: only show generated files for the active project's reports.
+    where = ["report_id IN (SELECT id FROM report_definitions WHERE project_id = :pid)"]
+    params: dict[str, Any] = {"tz": get_app_timezone(), "lim": limit + 1, "pid": project_id}
     if start_utc is not None:
         where.append("generated_at >= :start_utc")
         params["start_utc"] = start_utc
@@ -267,8 +288,10 @@ def list_files(
         params["q"] = f"%{search}%"
 
     sql = text(f"""
-        SELECT id, report_name, category, trigger_kind, fmt,
-               file_path, byte_size, status, error, generated_at,
+        SELECT id, report_name, category, trigger_kind, trigger_id, fmt,
+               file_path, byte_size, status, error, checksum,
+               sig_algorithm, sig_key_fingerprint, (signature IS NOT NULL) AS signed, generated_at,
+               (SELECT t2.name FROM report_triggers t2 WHERE t2.id = report_records.trigger_id) AS trigger_name,
                (archived_at IS NOT NULL) AS archived,
                to_char(generated_at AT TIME ZONE :tz, 'YYYY-MM-DD') AS local_date
         FROM report_records
@@ -299,10 +322,16 @@ def list_files(
             fmt=(r["fmt"] or "").upper(),
             byte_size=r["byte_size"],
             triggered_by=_triggered_by(r["trigger_kind"]),
+            trigger_id=r["trigger_id"],
+            trigger_label=_trigger_label(r["trigger_name"], r["trigger_kind"]),
             status=_status_label(r["status"], file_exists),
             file_exists=file_exists,
             archived=bool(r["archived"]),
             error=r["error"],
+            checksum=r["checksum"],
+            signed=bool(r["signed"]),
+            sig_algorithm=r["sig_algorithm"],
+            sig_key_fingerprint=r["sig_key_fingerprint"],
         )
         g = index.get(r["local_date"])
         if g is None:
@@ -316,7 +345,7 @@ def list_files(
         grand_bytes += size
 
     return FilesResponse(
-        timezone=settings.app_timezone,
+        timezone=get_app_timezone(),
         range=range,
         total_files=grand_files,
         total_storage_bytes=grand_bytes,
@@ -357,6 +386,75 @@ def preview_file(record_id: int, db: Annotated[Session, Depends(get_session)]):
         path=str(path),
         media_type=_media_type(path),
         headers={"Content-Disposition": f'inline; filename="{path.name}"'},
+    )
+
+
+# -------------------------------------------------------------------- verify
+class VerifyResponse(BaseModel):
+    record_id: int
+    status: str                     # verified | mismatch | file_missing | no_checksum
+    stored_checksum: Optional[str]
+    computed_checksum: Optional[str]
+    signature_status: str           # valid | invalid | unsigned | unknown
+    key_fingerprint: Optional[str]
+
+@router.get("/files/{record_id}/verify", response_model=VerifyResponse)
+def verify_file(record_id: int, db: Annotated[Session, Depends(get_session)]):
+    """Re-hash the file on disk and compare it to the stored checksum."""
+    row = db.execute(
+        text("SELECT id, file_path, checksum, signature, sig_key_fingerprint "
+             "FROM report_records WHERE id = :id"),
+        {"id": record_id},
+    ).mappings().first()
+    if row is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Report record not found.")
+    stored = row["checksum"]
+    signature = row["signature"]
+    fp = row["sig_key_fingerprint"]
+    try:
+        path = _resolve_report_file(row["file_path"])
+    except HTTPException as e:
+        if e.status_code in (status.HTTP_410_GONE, status.HTTP_404_NOT_FOUND):
+            return VerifyResponse(record_id=record_id, status="file_missing",
+                                  stored_checksum=stored, computed_checksum=None,
+                                  signature_status="unknown", key_fingerprint=fp)
+        raise
+    computed = sha256_file(str(path))
+    if not stored:
+        result = "no_checksum"
+    elif computed == stored:
+        result = "verified"
+    else:
+        result = "mismatch"
+    # Verify the signature against the freshly computed digest: a valid
+    # signature proves the on-disk file is exactly what was signed.
+    if not signature:
+        sig_status = "unsigned"
+    elif signing.verify_digest(computed, signature):
+        sig_status = "valid"
+    else:
+        sig_status = "invalid"
+    return VerifyResponse(record_id=record_id, status=result,
+                          stored_checksum=stored, computed_checksum=computed,
+                          signature_status=sig_status, key_fingerprint=fp)
+
+
+# -------------------------------------------------------------- signing key
+class SigningKeyResponse(BaseModel):
+    available: bool
+    algorithm: Optional[str]
+    key_fingerprint: Optional[str]
+    public_key_pem: Optional[str]
+
+@router.get("/signing-key", response_model=SigningKeyResponse)
+def get_signing_key():
+    """Public key + fingerprint so a report signature can be verified anywhere."""
+    ok = signing.signing_available()
+    return SigningKeyResponse(
+        available=ok,
+        algorithm=(signing.ALGORITHM if ok else None),
+        key_fingerprint=signing.key_fingerprint(),
+        public_key_pem=signing.public_key_pem(),
     )
 
 

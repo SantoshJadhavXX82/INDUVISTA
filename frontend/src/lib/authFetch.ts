@@ -13,8 +13,13 @@
  * call sites.
  */
 import { TOKEN_KEY } from "@/lib/auth";
+import { projectHeader } from "@/lib/projectKey";
 
 export function authHeaders(extra?: Record<string, string>): Record<string, string> {
   const t = localStorage.getItem(TOKEN_KEY);
-  return { ...(extra ?? {}), ...(t ? { Authorization: `Bearer ${t}` } : {}) };
+  return {
+    ...(extra ?? {}),
+    ...projectHeader(),
+    ...(t ? { Authorization: `Bearer ${t}` } : {}),
+  };
 }

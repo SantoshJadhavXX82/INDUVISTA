@@ -1,6 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
-import { Activity, Bell, ChevronDown, KeyRound, LogOut, Info, Search } from "lucide-react";
+import { Activity, Bell, Building2, Check, ChevronDown, KeyRound, LogOut, Info, Search, Settings2 } from "lucide-react";
 import { useNavigate } from "react-router";
 import { type HealthResponse } from "@/types/api";
 import { api } from "@/lib/api";
@@ -11,6 +11,7 @@ import { CommandPalette } from "@/components/CommandPalette";
 import { ThemeToggle } from "@/components/ui/theme-toggle";
 import { useIsMobile } from "@/lib/use-media-query";
 import { useAuth } from "@/lib/auth";
+import { useProject } from "@/lib/project";
 import { useTimeFormat } from "@/lib/timeFormat";
 import { currentShift, isoWeek, formatUptimeShort, type ShiftsConfig } from "@/lib/shifts";
 
@@ -88,6 +89,9 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
             borderBottom: "0.5px solid var(--separator)",
           }}
         >
+          {/* Active-project switcher — scopes the whole app to one project. */}
+          <ProjectSwitcher />
+
           {/* Command palette trigger — opens the Cmd/Ctrl+K palette.
               Dispatches the shortcut the palette already listens for, so no
               shared state is needed. Left-aligned (mr-auto); hidden on mobile
@@ -305,6 +309,106 @@ function NotificationBell() {
         </span>
       )}
     </button>
+  );
+}
+
+/**
+ * Active-project switcher (Multi-Project Phase MP). Shows the current
+ * project name; the dropdown lists active projects (checkmark on the active
+ * one) and a "Manage projects" link. Switching scopes the whole app.
+ */
+function ProjectSwitcher() {
+  const { projects, activeProject, activeProjectId, switchProject } = useProject();
+  const navigate = useNavigate();
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    function onClick(e: MouseEvent) {
+      if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false);
+    }
+    function onKey(e: KeyboardEvent) { if (e.key === "Escape") setOpen(false); }
+    document.addEventListener("mousedown", onClick);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onClick);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+
+  const label = activeProject?.name ?? "Select project";
+
+  return (
+    <div className="relative" ref={ref}>
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        title="Active project"
+        className="flex items-center gap-2 rounded-md px-2.5 py-1 text-xs font-medium transition-colors"
+        style={{
+          border: "0.5px solid var(--separator)",
+          color: "var(--text-primary)",
+          backgroundColor: open ? "var(--bg-grouped)" : "var(--bg-elevated)",
+          maxWidth: 200,
+        }}
+      >
+        <Building2 style={{ width: 14, height: 14, color: "var(--ios-blue)" }} strokeWidth={2} />
+        <span className="truncate">{label}</span>
+        <ChevronDown style={{ width: 13, height: 13, color: "var(--text-secondary)" }} />
+      </button>
+
+      {open && (
+        <div
+          className="absolute left-0 mt-2 w-60 rounded-xl py-1.5 z-50"
+          style={{
+            backgroundColor: "var(--bg-elevated)",
+            border: "0.5px solid var(--separator)",
+            boxShadow: "0 8px 28px rgba(0,0,0,0.16)",
+          }}
+        >
+          <div
+            className="px-3 py-1.5 text-[10px] uppercase tracking-wider"
+            style={{ color: "var(--text-secondary)", borderBottom: "0.5px solid var(--separator)" }}
+          >
+            Projects
+          </div>
+          <div className="max-h-64 overflow-auto py-1">
+            {projects.map((p) => (
+              <button
+                key={p.id}
+                onClick={() => { setOpen(false); if (p.id !== activeProjectId) void switchProject(p.id); }}
+                className="w-full flex items-center gap-2.5 px-3 py-2 text-sm text-left transition-colors hover:opacity-80"
+                style={{ color: "var(--text-primary)" }}
+              >
+                <span style={{ width: 16, display: "inline-flex" }}>
+                  {p.id === activeProjectId && (
+                    <Check style={{ width: 15, height: 15, color: "var(--ios-blue)" }} strokeWidth={2.5} />
+                  )}
+                </span>
+                <span className="flex-1 truncate">{p.name}</span>
+                {p.is_default && (
+                  <span className="text-[10px]" style={{ color: "var(--text-secondary)" }}>default</span>
+                )}
+              </button>
+            ))}
+            {projects.length === 0 && (
+              <div className="px-3 py-2 text-sm" style={{ color: "var(--text-secondary)" }}>
+                No projects
+              </div>
+            )}
+          </div>
+          <button
+            onClick={() => { setOpen(false); navigate("/config/projects"); }}
+            className="w-full flex items-center gap-2.5 px-3 py-2 text-sm text-left transition-colors hover:opacity-80"
+            style={{ color: "var(--text-primary)", borderTop: "0.5px solid var(--separator)" }}
+          >
+            <Settings2 className="h-4 w-4" style={{ color: "var(--text-secondary)" }} />
+            Manage projects
+          </button>
+        </div>
+      )}
+    </div>
   );
 }
 
